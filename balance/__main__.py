@@ -54,10 +54,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=0, help="서버 포트 (기본: 자동)")
     ap.add_argument("--no-window", action="store_true", help="창을 띄우지 않고 서버만 실행")
     ap.add_argument("--data", type=str, default=None, help="설정 · 캐시를 둘 폴더")
+    ap.add_argument("--fieldtest", nargs="+", metavar="FILE",
+                    help="현장 테스트: <색보정 전 영상> <편집 XML> [색보정 마스터]. Resolve 없이 분석만 돌린다")
+    ap.add_argument("--out", type=str, default=None, help="현장 테스트 결과를 둘 폴더")
     args = ap.parse_args(argv)
     if args.data:
         os.environ["BALANCE_DATA_DIR"] = args.data
     _setup_log()
+
+    if args.fieldtest:
+        import traceback
+        try:
+            from . import fieldtest
+            if len(args.fieldtest) < 2:
+                raise SystemExit("--fieldtest 에는 영상과 XML 이 필요합니다")
+            baked, xml = args.fieldtest[0], args.fieldtest[1]
+            master = args.fieldtest[2] if len(args.fieldtest) > 2 else None
+            out = args.out or str(Path(xml).parent / "ShotBalance_fieldtest")
+            z = fieldtest.run(baked, xml, master, out)
+            _fatal(f"현장 테스트가 끝났습니다.\n\n{z}")
+            return 0
+        except Exception:  # noqa: BLE001
+            _fatal("현장 테스트가 실패했습니다.\n\n" + traceback.format_exc())
+            return 1
 
     try:
         from .core import Engine
