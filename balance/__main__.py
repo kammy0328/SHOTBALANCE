@@ -38,12 +38,13 @@ def _setup_log() -> None:
         pass
 
 
-def _fatal(text: str) -> None:
+def _fatal(text: str, icon: int = 0x10) -> None:
+    """메시지 창. icon: 0x10 오류, 0x40 안내."""
     print(text, file=sys.stderr, flush=True)
     if sys.platform == "win32":
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, text[:1500], APP_NAME, 0x10)
+            ctypes.windll.user32.MessageBoxW(None, text[:1500], APP_NAME, icon)
         except Exception:  # noqa: BLE001
             pass
 
@@ -72,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
             master = args.fieldtest[2] if len(args.fieldtest) > 2 else None
             out = args.out or str(Path(xml).parent / "ShotBalance_fieldtest")
             z = fieldtest.run(baked, xml, master, out)
-            _fatal(f"현장 테스트가 끝났습니다.\n\n{z}")
+            _fatal(f"현장 테스트가 끝났습니다. 오류가 아니라 완료 안내입니다.\n\n{z}", 0x40)
             return 0
         except Exception:  # noqa: BLE001
             _fatal("현장 테스트가 실패했습니다.\n\n" + traceback.format_exc())

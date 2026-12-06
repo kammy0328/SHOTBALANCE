@@ -7,13 +7,15 @@ import numpy as np
 
 from ..color import preview, spaces
 from . import encoding, measure, temporal
-from .faces import FaceEngine, similarity
+from ..color.gamuts import EXPOSURE_W, weighted
+from .faces import SAME_ID, FaceEngine, similarity
 
 #: 측정 방식이 바뀌면 올린다. 캐시된 분석 결과가 무효가 된다.
-ANALYSIS_VERSION = 4
+ANALYSIS_VERSION = 5
 
 STAT_SIDE = 480        # 통계용 프레임 긴 변
 FACE_SIDE = 1280       # 얼굴·스킨 측정용 프레임 긴 변
+FULL_SIDE = 4096       # 인물 구분용 얼굴을 잘라 올 프레임 긴 변 (UHD 는 원본 그대로)
 MAX_REP = 3            # 스킨을 재는 대표 프레임 수
 MAX_FACES = 8          # 프레임당 다루는 얼굴 수
 
@@ -22,17 +24,43 @@ class Cancelled(Exception):
     pass
 
 
+MIN_EMBED_IOD = 18.0       # 원본 해상도에서 눈 사이가 이보다 좁은 얼굴은 인물 구분에 쓰지 않는다 (픽셀)
+
+
+def _embed_face(engine, code_full: np.ndarray, space: str, det: dict, k: float):
+    """det: 줄인 화면에서 찾은 얼굴, k: 원본/줄인 화면의 배율."""
+    lm = np.asarray(det["lm"], np.float32) * k
+    if float(np.linalg.norm(lm[1] - lm[0])) < MIN_EMBED_IOD:
+        return None
+    x, y, bw, bh = (float(v) * k for v in det["box"])
+    h, w = code_full.shape[:2]
+    x0, y0 = int(max(0, x - 0.5 * bw)), int(max(0, y - 0.5 * bh))
+    x1, y1 = int(min(w, x + 1.5 * bw)), int(min(h, y + 1.5 * bh))
+    if x1 - x0 < 24 or y1 - y0 < 24:
+        return None
+    bgr = preview.detector_image(spaces.to_dwg_linear(code_full[y0:y1, x0:x1], space))
+    row = np.zeros(15, np.float32)
+    row[:4] = (x - x0, y - y0, bw, bh)
+    row[4:14] = (lm - np.array([x0, y0], np.float32)).reshape(-1)
+    row[14] = det["score"]
+    return engine.embed(bgr, dict(row=row, scale=1.0))
+
+
 def _cluster(obs: list[dict]) -> list[dict]:
-    """대표 프레임들에서 얻은 얼굴 관측을 컷 안의 인물 단위로 묶는다."""
+    """대표 프레임들에서 얻은 얼굴 관측을 컷 안의 인물 단위로 묶는다.
+    같은 프레임의 두 얼굴은 다른 사람이다. 다른 프레임의 얼굴은 닮았거나, 같은 자리에 있으면서 아주 다르지 않으면 같은 사람이다."""
     groups: list[list[dict]] = []
     for o in sorted(obs, key=lambda x: -x["quality"]):
         best, best_s = None, 0.0
         for g in groups:
+            if o.get("frame") is not None and any(m.get("frame") == o["frame"] for m in g):
+                continue
             s = max(similarity(o, m) for m in g)
-            if o.get("ident") is None and o.get("emb") is None:
-                # 임베딩이 없으면 화면 위치로 묶는다
-                s = max(_box_iou(o["box"], m["box"]) for m in g)
-                s = 1.0 if s > 0.3 else 0.0
+            near = max(_box_iou(o["box"], m["box"]) for m in g) > 0.3
+            if o.get("ident") is None and (o.get("emb") is None or all(m.get("emb") is None for m in g)):
+                s = 1.0 if near else 0.0                     # 임베딩이 없으면 화면 위치로 묶는다
+            elif o.get("ident") is None:
+                s = 1.0 if (s >= SAME_ID or (near and s >= 0.15)) else 0.0
             if s > best_s:
                 best, best_s = g, s
         if best is not None and best_s >= 0.5:
@@ -52,7 +80,13 @@ def _cluster(obs: list[dict]) -> list[dict]:
             e = np.mean(np.asarray(embs, np.float32), axis=0)
             emb = (e / max(float(np.linalg.norm(e)), 1e-9)).tolist()
         q = float(np.mean([m["quality"] for m in g])) * (1.0 if spread < 0.15 else 0.8)
-        out.append(dict(rgb=[float(v) for v in rgb], quality=round(q, 3), n=int(sum(m["n"] for m in g)),
+        wf = [(m["rgb_face"], m["quality"]) for m in g if m.get("rgb_face")]
+        rgb_face = None
+        if wf:
+            ww = np.array([q_ for _, q_ in wf], np.float64)
+            lf = np.log2(np.maximum(np.array([r_ for r_, _ in wf], np.float64), 1e-6))
+            rgb_face = [float(v) for v in 2.0 ** ((lf * (ww / ww.sum())[:, None]).sum(axis=0))]
+        out.append(dict(rgb=[float(v) for v in rgb], rgb_face=rgb_face, quality=round(q, 3), n=int(sum(m["n"] for m in g)),
                         count=len(g), emb=emb, ident=g[0].get("ident"),
                         size=float(np.median([m["size"] for m in g])),
                         box=[float(v) for v in g[0]["box"]], clip=float(np.mean([m["clip"] for m in g]))))
@@ -102,6 +136,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             if src_in <= j < src_out and j not in codes:
                 codes[j] = code
                 sparse.append(j)
+        burst_run = sorted(i for i in burst if i in codes)       # 연속 구간 전체 (조명 변화 판정용)
         burst = [i for i in burst if i not in sparse]
         if not sparse:                                         # 아주 짧은 컷
             sparse, burst = burst[:1], burst[1:]
@@ -120,8 +155,12 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             lin = spaces.to_dwg_linear(codes[i], space)
             stats[i] = measure.frame_stats(lin, codes[i])
             lins[i] = lin
+        light = [0.0]
+        for a, b in zip(burst_run, burst_run[1:]):
+            if b == a + 1:
+                light.append(light[-1] + measure.robust_step(weighted(lins[a], EXPOSURE_W), weighted(lins[b], EXPOSURE_W)))
         tmp = temporal.classify(sparse, [stats[i]["level"] for i in sparse],
-                                burst, [stats[i]["level"] for i in burst])
+                                burst, [stats[i]["level"] for i in burst], burst_light=light)
         rep = temporal.pick_spread(tmp["rep_frames"], MAX_REP)
         offs = {i: tmp["rep"] - stats[i]["level"] for i in rep}
         merged = measure.merge_stats([stats[i] for i in rep], [offs[i] for i in rep])
@@ -172,6 +211,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                     if sk is None:
                         continue
                     obs.append(dict(rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
+                                    rgb_face=[v * float(gain) for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
                                     clip=sk["clip"], ident=f.get("ident"), emb=None, size=sk["iod"] / w,
                                     box=[f["box"][0] / w, f["box"][1] / h, f["box"][2] / w, f["box"][3] / h]))
             elif engine is not None and engine.available:
@@ -179,12 +219,18 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                 bgr = preview.detector_image(lin_hi)
                 dets = sorted(engine.detect(bgr), key=lambda d: -(d["box"][2] * d["box"][3] * d["score"]))[:MAX_FACES]
                 boxes = [d["box"] for d in dets]
+                code_full = None
                 for d in dets:
                     sk = measure.sample_skin(lin_hi, d["lm"], clipped, d["score"])
                     if sk is None or sk["quality"] < 0.12:
                         continue
-                    emb = engine.embed(bgr, d)
+                    # 인물 구분용 임베딩은 원본 해상도에서 얼굴만 잘라, 그 얼굴에 노출을 맞춰서 뽑는다.
+                    # 줄인 화면의 작은 얼굴이나 어두운 얼굴에서 뽑으면 서로 다른 사람이 비슷하게 나온다.
+                    if code_full is None:
+                        code_full = src.read(i, FULL_SIDE) if max(src.info.width, src.info.height) > FACE_SIDE else code_hi
+                    emb = _embed_face(engine, code_full, space, d, code_full.shape[1] / w)
                     obs.append(dict(rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
+                                    rgb_face=[v * float(gain) for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
                                     clip=sk["clip"], ident=None, emb=emb, size=sk["iod"] / w,
                                     box=[d["box"][0] / w, d["box"][1] / h, d["box"][2] / w, d["box"][3] / h]))
             bg = measure.background_chroma(lin_hi[rows, cols], clipped[rows, cols],
