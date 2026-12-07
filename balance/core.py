@@ -85,6 +85,8 @@ class Engine:
         self.by_key: dict[str, list[dict]] = {}
         self.conn: dict = {"status": "disconnected", "message": "", "demo": False}
         self.job: dict | None = None
+        self.suggestions: list[list[str]] = []     # 그룹 제안 (저장하지 않는다)
+        self.last_check: dict | None = None
         self.version = 0
         self.undo_stack: list[dict] = []
         self.redo_stack: list[dict] = []
@@ -482,6 +484,44 @@ class Engine:
         if self.session is not None and self.store is not None and self.store.settings["follow_selection"]:
             self.rworker.submit(self.session.goto, cut_id, at_start)
 
+    # ============================================================ 노드 점검
+    def check_node(self, key: str) -> None:
+        """고른 컷의 노드에 시험 값을 잠깐 써 보고 스틸로 노드 설정을 확인한다 (실험 기능). 끝나면 원래 값으로 되돌린다."""
+        with self.lock:
+            cut = self.by_key.get(key, [None])[0]
+            if self.session is None or self.store is None or cut is None or self.job is not None:
+                return
+            if cut.get("node_index") is None:
+                self._toast(f"{self.store.settings['node_label']} 노드가 없는 컷입니다", "warn")
+                return
+            label = self.store.settings["node_label"]
+            have = self._written().get(cut["id"]) or [[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]]
+        self._toast("노드를 점검합니다. 뷰어가 잠깐 밝아졌다가 돌아옵니다")
+
+        def run():
+            from .resolve import check
+            tmp = self.cache / "check"
+            tmp.mkdir(parents=True, exist_ok=True)
+            paths = {}
+            try:
+                self.session.goto(cut["id"])
+                for name, slope in check.TESTS:
+                    if not self.session.write_cdl(cut["id"], label, slope, (0.0, 0.0, 0.0)):
+                        break
+                    time.sleep(0.0 if self.conn.get("demo") else 0.5)        # 뷰어가 다시 그릴 시간
+                    p = tmp / f"{name}.png"
+                    p.unlink(missing_ok=True)
+                    self.session.export_still(p)
+                    paths[name] = p
+            finally:
+                self.session.write_cdl(cut["id"], label, have[0], have[1])    # 무슨 일이 있어도 원래 값으로
+            res = check.judge(*(paths.get(n, tmp / "missing") for n, _ in check.TESTS))
+            self.last_check = {"key": key, **res}
+            self._bump(save=False)
+            self._toast(f"{cut['index']:02d}번 컷 노드 점검: {res['text']}", res["level"])
+
+        self.rworker.submit(run)
+
     # ================================================================ 인물
     def _people(self, gid: str) -> list[dict]:
         """그룹에서 구분한 인물과, 각 인물로 묶인 얼굴들 (얼굴이 많은 인물부터)."""
@@ -844,6 +884,64 @@ class Engine:
                 msg += f". 읽지 못한 컷이 {errors}개 있습니다"
             self._toast(msg, "warn" if (n_flag or errors) else "ok")
 
+    # ============================================================ 그룹 제안
+    def suggest_groups(self) -> None:
+        """그룹에 들지 않은 컷을 측정하고, 같은 세팅으로 보이는 컷끼리 묶어 제안한다. 묶는 것은 사람이 정한다."""
+        with self.lock:
+            if self.store is None or self.job is not None:
+                return
+            free = [k for k in self.by_key if not self.store.cuts[k].get("group") and self.by_key[k][0]["media_ok"]]
+            targets = [k for k in free if self._analysis(k) is None or self._is_stale(k)]
+            if len(free) < 2:
+                self._toast("그룹에 들지 않은 컷이 두 개 이상 있어야 합니다")
+                return
+            self.job = {"kind": "suggest", "total": len(targets), "done": 0, "active": [], "cancel": False,
+                        "groups": [], "started": time.time()}
+        self._bump(save=False)
+        threading.Thread(target=self._run_suggest, args=(free, targets), daemon=True, name="suggest").start()
+
+    def _run_suggest(self, free: list[str], targets: list[str]) -> None:
+        from .analysis.suggest import suggest
+        job = self.job
+        try:
+            if targets:
+                with ThreadPoolExecutor(max_workers=self.n_workers, thread_name_prefix="analyze") as ex:
+                    for f in as_completed([ex.submit(self._analyze_key, k) for k in targets]):
+                        f.result()
+            with self.lock:
+                items = [(k, self._order(k), self._analysis(k)) for k in free
+                         if k in self.store.cuts and not self.store.cuts[k].get("group") and self._analysis(k) is not None]
+                self.suggestions = [] if job["cancel"] else suggest(items)
+                n = len(self.suggestions)
+        finally:
+            with self.lock:
+                self.job = None
+            self._bump()
+        if not job["cancel"]:
+            self._toast(f"같은 세팅으로 보이는 묶음 {n}개를 찾았습니다. 확인하고 묶어 주세요" if n else
+                        "같은 세팅으로 보이는 컷을 찾지 못했습니다", "ok" if n else "info")
+
+    def resolve_suggestion(self, index: int, accept: bool) -> None:
+        with self.lock:
+            if not 0 <= index < len(self.suggestions):
+                return
+            keys = [k for k in self.suggestions.pop(index) if k in self.store.cuts and not self.store.cuts[k].get("group")]
+        if accept and len(keys) >= 2:
+            self.create_group(keys)
+            self.analyze()
+        else:
+            self._bump(save=False)
+
+    def _suggestions(self) -> list[dict]:
+        out = []
+        for keys in self.suggestions:
+            keys = [k for k in keys if k in self.by_key and not self.store.cuts[k].get("group")]
+            if len(keys) >= 2:
+                out.append({"keys": keys})
+            else:
+                out.append({"keys": []})
+        return out
+
     # ================================================================ 의도
     def intent(self, scope: str, keys: list[str] | None = None, gid: str | None = None,
                exp: float = 0.0, temp: float = 0.0, tint: float = 0.0, sat: float = 0.0, reset: bool = False) -> None:
@@ -1039,7 +1137,8 @@ class Engine:
                                "hq": self.faces.hq_ready},
                     "steps": {"exp": config.EXP_STEP, "exp_fine": config.EXP_STEP_FINE,
                               "exp_coarse": config.EXP_STEP_COARSE, "wb": config.WB_STEP, "sat": config.SAT_STEP},
-                    "densities": list(lut.DENSITIES), "lut_error": self.lut_error}
+                    "densities": list(lut.DENSITIES), "lut_error": self.lut_error,
+                    "suggestions": self._suggestions() if self.store is not None else []}
             if self.job is not None:
                 j = self.job
                 base["job"] = {"kind": j["kind"], "total": j["total"], "done": j["done"],

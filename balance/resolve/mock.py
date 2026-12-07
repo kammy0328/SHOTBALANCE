@@ -160,6 +160,11 @@ class MockTimeline:
 
     def SetCurrentTimecode(self, tc):
         self.playhead = tc
+        from .api import frames_to_tc
+        for it in self.items:
+            mid = it.GetStart() + it.GetDuration() // 2
+            if tc in (frames_to_tc(mid, self.fps), frames_to_tc(it.GetStart(), self.fps)):
+                self.current_item = it
         return True
 
 
@@ -179,6 +184,32 @@ class MockProject:
 
     def GetTimelineCount(self):
         return len(self.timelines)
+
+    # 노드 점검용: 재생헤드에 있는 클립의 CDL 을 흉내 내 스틸을 만든다
+    node_linear, lum_mix, node_dead = True, 0.0, False
+
+    def ExportCurrentFrameAsStill(self, path):
+        import cv2
+        import numpy as np
+        item = getattr(self.timeline, "current_item", None)
+        cdl = getattr(item, "cdl", None) or {}
+        slope = np.array([float(v) for v in cdl.get("Slope", "1 1 1").split()])
+        if self.node_dead:
+            slope = np.ones(3)
+        x = np.linspace(0.0, 1.0, 320)[None, :, None] ** 2.2 * 0.9 * np.ones((180, 1, 3)) * np.array([1.0, 0.8, 0.7])
+        log = lambda v: np.clip(0.0754 * np.log2(v + 0.0075) + 0.5327, 0, 1)        # noqa: E731
+        if self.node_linear:
+            y = x * slope
+            if self.lum_mix:                         # 휘도를 지키도록 다른 채널을 내린다
+                w = np.array([0.2126, 0.7152, 0.0722])
+                m = slope.min()                      # 세 채널을 함께 올린 몫은 그대로, 채널 차이만 보정한다
+                y = y * (1 - self.lum_mix + self.lum_mix * m * (x @ w)[..., None] / np.maximum((y @ w)[..., None], 1e-6))
+            code = log(y)
+        else:
+            code = np.clip(log(x) * slope, 0, 1)
+        lin = 2.0 ** ((code - 0.5327) / 0.0754) - 0.0075
+        img = np.clip(np.maximum(lin, 0) / (np.maximum(lin, 0) + 0.6) * 1.6, 0, 1) ** (1 / 2.4)
+        return bool(cv2.imwrite(str(path), (img[:, :, ::-1] * 255).astype(np.uint8)))
 
     def GetTimelineByIndex(self, i):
         return self.timelines[i - 1] if 1 <= i <= len(self.timelines) else None

@@ -76,6 +76,14 @@ def main():
             for field in ("thumb_head", "thumb_tail"):
                 c[field] = m[field] if c["analyzed"] else None
             c["pending"] = False
+        for g in state["groups"]:
+            for person in g.get("people", []):
+                for f in person["faces"]:
+                    if f["thumb"]:
+                        name = f["thumb"].split("/")[-1].split("?")[0]
+                        shutil.copyfile(eng.cache / "thumbs" / name, OUT / "thumbs" / name)
+                        f["thumb"] = f"demo/thumbs/{name}"
+        state["suggestions"] = []
         state["conn"]["product"] = "DaVinci Resolve Studio (데모)"
         state["job"] = None
         state["can_undo"] = state["can_redo"] = False

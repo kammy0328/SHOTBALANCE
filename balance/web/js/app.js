@@ -10,7 +10,7 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const flash = (el, cls, ms = 700) => { el.classList.remove(cls); void el.offsetWidth; el.classList.add(cls); setTimeout(() => el.classList.remove(cls), ms); };
 
 const ui = {
-  st: null, sel: new Set(), anchor: null, filter: "all", scope: "cut", compare: false, size: "m",
+  st: null, sel: new Set(), faceSel: new Set(), anchor: null, filter: "all", scope: "cut", compare: false, size: "m",
   view: "cut", sort: "time", edge: null, pairs: new Map(), pairList: [],
   cards: new Map(), chips: new Map(), byId: new Map(), groups: new Map(),
   entered: false, hadJob: false, railSig: "", lastValue: null, lastTarget: "", pop: null,
@@ -122,7 +122,8 @@ function renderBar() {
     const p = job.total ? job.done / job.total : 0.08;
     btn.style.setProperty("--p", p);
     $("#progress").style.setProperty("--p", p);
-    $("#match-label").textContent = job.cancel ? "멈추는 중" : job.kind === "models" ? "모델 받는 중"
+    $("#match-label").textContent = job.cancel ? "멈추는 중" : job.kind === "models" ? (job.total > 2 ? `모델 받는 중 ${job.done}%` : "모델 받는 중")
+      : job.kind === "suggest" ? `같은 세팅 찾는 중 ${job.done}/${job.total}`
       : job.kind === "sync" ? `타임라인에 쓰는 중 ${job.done}/${job.total}` : `분석 중 ${job.done}/${job.total}`;
     btn.title = "누르면 멈춥니다";
   } else {
@@ -147,6 +148,14 @@ function renderRail() {
   if (loose && st.groups.length) rows.push({ id: "none", name: "미지정", count: loose, kind: "none" });
   const sig = JSON.stringify([rows.map((r) => [r.id, r.name, r.count, r.color, r.ref, r.mode, r.flagged, r.busy > 0]), ui.filter]);
   $("#btn-new-group").disabled = !ui.sel.size;
+  const nsug = (st.suggestions || []).filter((x) => x.keys.length).length;
+  const sb = $("#btn-suggest");
+  sb.hidden = !st.cuts.length || (!nsug && loose < 2);
+  sb.disabled = !!st.job;
+  sb.classList.toggle("has-news", nsug > 0);
+  $("#suggest-label").textContent = nsug ? `묶음 제안 ${nsug}개 보기` : "같은 세팅 찾기";
+  if (nsug && !ui.sugSeen && !st.job) { ui.sugSeen = true; requestAnimationFrame(() => openPop(sb, suggestPop(), "suggest")); }
+  if (!nsug) ui.sugSeen = false;
   if (sig === ui.railSig) return;
   ui.railSig = sig;
   const list = $("#rail-list");
@@ -723,7 +732,69 @@ function renderMeter() {
     if (g.bridge) lines.push("기준 컷에 얼굴이 없어 밝기 분포로 이었습니다.");
     $("#g-note").innerHTML = lines.map(F.esc).join("<br>");
     $("#g-note").style.marginLeft = "0";
+    const gs = $("#g-strength"), pct = Math.round((g.strength ?? 1) * 100);
+    if (document.activeElement !== gs) gs.value = pct;
+    gs.style.setProperty("--p", gs.value + "%");
+    $("#g-strength-out").textContent = gs.value + "%";
+    $("#g-strength-note").textContent = pct >= 100 ? "" : pct === 0 ? "자동 보정을 쓰지 않습니다. 직접 더한 값만 남습니다."
+      : `기준과의 차이를 ${pct}%만 줄입니다. 컷마다 다른 조명을 일부러 남길 때 씁니다.`;
+    renderPeople(g);
   }
+}
+
+/* ────────────────────────────────────────────────────── 인물 */
+function renderPeople(g) {
+  const people = g.people || [], box = $("#g-people");
+  box.hidden = !people.length;
+  if (!people.length) return;
+  const alive = new Set(people.flatMap((p) => p.faces.map((f) => f.key + "#" + f.fi)));
+  if (ui.faceGroup !== g.id) { ui.faceGroup = g.id; ui.faceSel = new Set(); }
+  for (const k of [...ui.faceSel]) if (!alive.has(k)) ui.faceSel.delete(k);
+  const sig = JSON.stringify([g.id, people.map((p) => [p.id, p.edited, p.faces.map((f) => [f.key, f.fi, f.thumb])]), [...ui.faceSel]]);
+  if (sig !== ui.peopleSig) {
+    ui.peopleSig = sig;
+    $("#people-list").innerHTML = people.map((p, i) => `<div class="person${p.edited ? " is-edited" : ""}"><span class="person-n" title="${p.edited ? "직접 고친 인물" : ""}">${i + 1}</span><div class="person-faces">` +
+      p.faces.map((f) => { const id = f.key + "#" + f.fi; return `<button class="face${ui.faceSel.has(id) ? " is-on" : ""}" data-face="${F.esc(id)}" title="${F.pad2(f.index)}번 컷">${f.thumb ? `<img src="${F.esc(f.thumb)}" alt="" loading="lazy">` : `<span>${F.pad2(f.index)}</span>`}</button>`; }).join("") +
+      `</div></div>`).join("");
+  }
+  const n = ui.faceSel.size;
+  $("#people-merge").disabled = n < 2;
+  $("#people-split").disabled = n < 1;
+  $("#people-reset").disabled = !people.some((p) => p.edited);
+  $("#people-hint").textContent = n ? `얼굴 ${n}개 선택` : "잘못 묶인 얼굴을 눌러 고칩니다";
+}
+
+function peopleAct(action) {
+  const g = activeGroup(); if (!g) return;
+  const faces = [...ui.faceSel].map((id) => { const i = id.lastIndexOf("#"); return [id.slice(0, i), Number(id.slice(i + 1))]; });
+  ui.faceSel = new Set(); ui.peopleSig = "";
+  act("people", { gid: g.id, action, faces });
+}
+
+/* ────────────────────────────────────────────────────── 그룹 제안 */
+function suggestPop() {
+  const st = ui.st, list = (st.suggestions || []).map((x, i) => ({ ...x, i })).filter((x) => x.keys.length);
+  const p = h("div", "pop is-wide is-sug", `<h3>같은 세팅으로 보이는 컷</h3>
+    <p class="pop-text">밝기 분포와 색, 인물이 함께 닮은 컷끼리 모았습니다. 틀릴 수 있으니 확인하고 묶으세요. 묶은 뒤에도 컷을 빼거나 더할 수 있습니다.</p>` +
+    list.map((x) => {
+      const cuts = x.keys.map((k) => st.cuts.find((c) => c.key === k)).filter(Boolean);
+      const strip = cuts.slice(0, 5).map((c) => c.thumb ? `<img src="${F.esc(c.thumb)}" alt="" title="${F.pad2(c.index)}번 컷">` : "").join("") + (cuts.length > 5 ? `<span class="sug-more">+${cuts.length - 5}</span>` : "");
+      return `<div class="sug" data-i="${x.i}"><div class="sug-strip">${strip}</div><div class="sug-row"><span>${cuts.map((c) => F.pad2(c.index)).join(" · ")}</span>` +
+        `<button class="btn" data-sug="show">컷 보기</button><button class="btn" data-sug="skip">넘기기</button><button class="btn is-solid" data-sug="take">그룹으로 묶기</button></div></div>`;
+    }).join(""));
+  p.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-sug]"); if (!b) return;
+    const i = Number(b.closest(".sug").dataset.i), x = (ui.st.suggestions || [])[i];
+    if (b.dataset.sug === "show" && x) {
+      const ids = x.keys.map((k) => ui.st.cuts.find((c) => c.key === k)).filter(Boolean).map((c) => c.id);
+      closePop(); setFilter("all"); ui.sel = new Set(ids); ui.anchor = ids[0]; render();
+      ui.cards.get(ids[0])?.el.scrollIntoView({ block: "center", behavior: "smooth" });
+      return;
+    }
+    closePop(); ui.sugSeen = false;
+    act("suggest/resolve", { index: i, accept: b.dataset.sug === "take" });
+  });
+  return p;
 }
 
 /* ────────────────────────────────────────────────────── 동작 */
@@ -878,8 +949,11 @@ function settingsPop() {
     <div class="pop-sep"></div>
     <button class="pop-item" data-do="import-groups">${icon("i-plus")}Resolve 의 그룹 가져오기</button>
     <button class="pop-item" data-do="rewrite">${icon("i-refresh")}모든 값을 Resolve 에 다시 쓰기</button>
+    <button class="pop-item" data-do="check" title="고른 컷의 노드에 시험 값을 잠깐 써 보고, Resolve 가 내보낸 스틸로 Gamma · Lum Mix 설정을 확인합니다. 끝나면 원래 값으로 돌아옵니다">${icon("i-ring")}<span>고른 컷으로 노드 점검<small style="display:block;color:var(--k5);font-size:11.5px">실험 기능. 뷰어가 잠깐 밝아졌다가 돌아옵니다</small></span></button>
     ${(st.timelines || []).length > 1 ? `<button class="pop-item" data-do="timelines">${icon("i-layers")}다른 타임라인에 같은 값 쓰기</button>` : ""}
     ${st.models.detector && st.models.recognizer ? "" : `<button class="pop-item" data-do="models">${icon("i-target")}얼굴 인식 모델 내려받기</button>`}
+    ${st.models.hq ? `<div class="pop-row"><span>인물 구분: 고정밀 모델<small>ArcFace (InsightFace). 비상업 용도로만 쓸 수 있습니다</small></span></div>`
+      : `<button class="pop-item" data-do="models-hq" title="닮은 사람을 훨씬 잘 구분합니다. 약 280MB 를 한 번 내려받습니다">${icon("i-target")}<span>고정밀 인물 인식 모델 내려받기<small style="display:block;color:var(--k5);font-size:11.5px">ArcFace, 약 280MB. 비상업 용도 전용 라이선스</small></span></button>`}
     <div class="pop-foot">${st.app.name} ${st.app.version}${st.conn.resolve_version ? ", Resolve " + F.esc(st.conn.resolve_version) : ""}</div>`);
   $('[data-set="apply_mode"]', p).value = s.apply_mode;
   $('[data-set="default_log"]', p).value = s.default_log;
@@ -1020,8 +1094,10 @@ function wire() {
     else if (d === "node-guide") openPop(b, nodeGuidePop(), "node");
     else if (d === "import-groups") { closePop(); act("group/import", { source: "resolve" }); }
     else if (d === "rewrite") { closePop(); act("apply", { force: true }); }
+    else if (d === "check") { closePop(); const ks = selKeys(); if (ks.length === 1) act("check", { key: ks[0] }); else toast("점검할 컷을 하나만 고르세요"); }
     else if (d === "timelines") openPop($("#btn-settings"), timelinesPop(), "timelines");
     else if (d === "models") { closePop(); act("models"); toast("얼굴 인식 모델을 내려받습니다 (약 39MB)"); }
+    else if (d === "models-hq") { closePop(); act("models", { hq: true }); toast("고정밀 인물 인식 모델을 내려받습니다 (약 280MB)"); }
   });
 
   // 보기 옵션
@@ -1080,6 +1156,22 @@ function wire() {
     const b = e.target.closest("button"), g = activeGroup(); if (!b || !g) return;
     if (b.dataset.v === "median") act("group/update", { id: g.id, mode: "median", ref: null });
     else if (!g.ref) { act("group/update", { id: g.id, mode: "reference" }); toast("기준으로 삼을 컷을 고르고 '기준 컷'을 누르세요"); }
+  });
+  const gs = $("#g-strength");
+  gs.addEventListener("input", () => { gs.style.setProperty("--p", gs.value + "%"); $("#g-strength-out").textContent = gs.value + "%"; });
+  gs.addEventListener("change", () => { const g = activeGroup(); if (g) act("group/update", { id: g.id, strength: Number(gs.value) / 100 }); gs.blur(); });
+  $("#people-list").addEventListener("click", (e) => {
+    const b = e.target.closest(".face"); if (!b) return;
+    ui.faceSel.has(b.dataset.face) ? ui.faceSel.delete(b.dataset.face) : ui.faceSel.add(b.dataset.face);
+    render();
+  });
+  $("#people-merge").addEventListener("click", () => peopleAct("merge"));
+  $("#people-split").addEventListener("click", () => peopleAct("split"));
+  $("#people-reset").addEventListener("click", () => peopleAct("reset"));
+  $("#btn-suggest").addEventListener("click", (e) => {
+    const n = (ui.st.suggestions || []).filter((x) => x.keys.length).length;
+    if (n) openPop(e.currentTarget, suggestPop(), "suggest");
+    else { act("suggest"); toast("그룹에 들지 않은 컷을 살펴봅니다"); }
   });
   $("#btn-del-group").addEventListener("click", () => { const g = activeGroup(); if (g) { act("group/delete", { id: g.id }); setFilter("all"); } });
   $("#meter-handle").addEventListener("click", () => $("#meter").classList.toggle("is-min"));

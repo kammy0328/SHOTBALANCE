@@ -467,3 +467,50 @@ def test_helpers():
     assert frames_to_tc(86400 + 25, 23.976) == "01:00:01:01"
     assert frames_to_tc(1800, 29.97, drop=True) == "00:01:00;02"
     assert frames_to_tc(17982, 29.97, drop=True) == "00:10:00;00"
+
+
+def test_group_suggestion(eng):
+    """그룹에 들지 않은 컷에서 같은 세팅을 찾아 제안하고, 받아들이면 그룹이 된다."""
+    s = eng.state()
+    studio = next(g for g in s["groups"] if g["name"] == "스튜디오")
+    keys = [c["key"] for c in s["cuts"] if c["group"] == studio["id"]]
+    n_groups = len(s["groups"])
+    eng.delete_group(studio["id"])
+    eng.suggest_groups()
+    wait(lambda: eng.job is None, 120)
+    sug = [x["keys"] for x in eng.state()["suggestions"]]
+    assert sug and all(len(x) >= 2 for x in sug)
+    best = max(sug, key=len)
+    hit = [x for x in sug if set(x) & set(keys)]
+    print("SUG", [len(x) for x in sug], sum(len(x) for x in hit))
+    assert all(set(x) <= set(keys) for x in hit)              # 다른 세트의 컷과 섞지 않는다
+    assert sum(len(x) for x in hit) >= 6                      # 같은 세트의 컷 대부분을 찾는다
+    eng.resolve_suggestion(sug.index(best), True)
+    wait(lambda: eng.job is None, 120)
+    settle(eng)
+    s2 = eng.state()
+    assert len(s2["groups"]) == n_groups and len(s2["suggestions"]) == len(sug) - 1
+    made = next(g for g in s2["groups"] if g["id"] not in {g["id"] for g in s["groups"]})
+    assert made["count"] == len(best) and made["analyzed"] == len(best)
+    eng.resolve_suggestion(0, False) if s2["suggestions"] else None
+    eng.undo_stack.clear()
+
+
+def test_node_check(eng):
+    """노드 점검: 시험 값을 써 보고 스틸로 판정한 뒤 원래 값으로 되돌린다."""
+    from balance.resolve.mock import MockProject
+    c = next(c for c in eng.state()["cuts"] if c["node"] and c["group"] and abs(c["total"]["exp"]) > 0.05)
+    settle(eng)
+    before = slope_of(eng, c["id"])
+    cases = [({}, "ok"), ({"node_dead": True}, "no_effect"), ({"node_linear": False}, "not_linear"), ({"lum_mix": 1.0}, "lum_mix")]
+    try:
+        for flags, want in cases:
+            for k, v in {"node_dead": False, "node_linear": True, "lum_mix": 0.0, **flags}.items():
+                setattr(MockProject, k, v)
+            eng.last_check = None
+            eng.check_node(c["key"])
+            wait(lambda: eng.last_check is not None, 30)
+            assert eng.last_check["code"] == want, (flags, eng.last_check)
+            assert np.allclose(slope_of(eng, c["id"]), before)        # 원래 값으로 돌아왔다
+    finally:
+        MockProject.node_dead, MockProject.node_linear, MockProject.lum_mix = False, True, 0.0

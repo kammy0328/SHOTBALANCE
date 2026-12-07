@@ -54,15 +54,16 @@ export class DemoApi {
     const useWb = hasWb && st.wb_enabled && (c.use_wb ?? (a.wb_apply || st.apply_low));
     const hasBlack = valid && ["ref", "floor"].includes(a.black_method);
     const useBlack = !!(hasBlack && useExp && st.black_enabled && st.apply_mode === "linear_gain" && (c.use_black ?? (a.black_apply || st.apply_low)));
-    const aExp = useExp ? a.exp : 0, aWb = useWb ? a.wb : [1, 1, 1];
+    const q = g ? g.strength ?? 1 : 1;       // 맞춤 강도
+    const aExp = useExp ? q * a.exp : 0, aWb = useWb ? a.wb.map((v) => v ** q) : [1, 1, 1];
     const wi = this.wbIntent(gi.temp + ci.temp, gi.tint + ci.tint);
     const exp = aExp + gi.exp + ci.exp, wb = aWb.map((v, i) => v * wi[i]);
-    const k = useBlack ? a.black_k : [1, 1, 1], ig = 2 ** (gi.exp + ci.exp);
+    const k = useBlack ? a.black_k.map((v) => v ** q) : [1, 1, 1], ig = 2 ** (gi.exp + ci.exp) * q;
     const useSat = !!(valid && ["ref", "camera"].includes(a.sat_method) && useExp && st.sat_enabled && (c.use_sat ?? (a.sat_apply || st.apply_low)));
-    const sk = useSat && useWb ? a.sat_k : [1, 1, 1];
-    const sat = Math.max(0.4, Math.min(1.8, 2 ** ((gi.sat || 0) + (ci.sat || 0)) * (useSat ? a.sat : 1)));
+    const sk = useSat && useWb ? a.sat_k.map((v) => v ** q) : [1, 1, 1];
+    const sat = Math.max(0.4, Math.min(1.8, 2 ** ((gi.sat || 0) + (ci.sat || 0)) * (useSat ? a.sat ** q : 1)));
     return { exp: r4(exp), wb, slope: wb.map((v, i) => 2 ** exp * v * k[i] * sk[i]), offset: (useBlack ? a.black_o : [0, 0, 0]).map((v) => v * ig),
-             black: useBlack ? a.black : 0, sat: r4(sat), auto_exp: r4(aExp), group_exp: gi.exp, cut_exp: ci.exp,
+             black: useBlack ? q * a.black : 0, sat: r4(sat), auto_exp: r4(aExp), group_exp: gi.exp, cut_exp: ci.exp,
              use_exp: !!useExp, use_wb: !!useWb, use_black: useBlack, use_sat: useSat, locked: false };
   }
 
@@ -106,6 +107,8 @@ export class DemoApi {
     }
     g.identities = new Set(live.flatMap((c) => this.d.truth[c.key].idents)).size;
     const ag = this.d.after.groups.find((x) => x.id === gid);
+    g.strength = g.strength ?? 1;
+    g.people = same && ag && live.length === members.length ? ag.people || [] : [];
     if (same && ag) { g.cameras = ag.cameras; g.cameras_by = ag.cameras_by; }
     else {
       const names = ref ? [ref.name[0], ...live.map((c) => c.name[0])] : [];
@@ -280,6 +283,7 @@ export class DemoApi {
         this.remember();
         if (b.name) g.name = String(b.name).slice(0, 40);
         if (b.mode) g.mode = b.mode;
+        if (b.strength != null) g.strength = Math.max(0, Math.min(1, Number(b.strength)));
         if ("ref" in b) { g.ref = b.ref; if (b.ref) g.mode = "reference"; }
         this.rematch(g.id);
         break;
@@ -301,7 +305,32 @@ export class DemoApi {
         break;
       }
       case "apply": case "sync": this.toast("미리보기에서는 Resolve 에 쓰지 않습니다"); break;
-      case "models": case "rescan": case "goto": break;
+      case "people": this.toast("미리보기에서는 인물 묶음을 고칠 수 없습니다. 앱에서는 얼굴을 골라 합치거나 떼어 냅니다"); break;
+      case "suggest": {
+        const free = s.cuts.filter((c) => !c.group && c.media_ok);
+        if (free.length < 2) { this.toast("그룹에 들지 않은 컷이 두 개 이상 있어야 합니다"); break; }
+        s.job = { kind: "suggest", total: free.length, done: 0, active: [], cancel: false };
+        this.push();
+        for (const c of free) { await sleep(160); s.job.done++; this.push(); }
+        s.job = null;
+        // 미리보기: 같은 릴(파일 이름 첫 글자)의 컷을 한 묶음으로 보여 준다
+        const by = {};
+        for (const c of free) (by[c.name[0]] ||= []).push(c.key);
+        s.suggestions = Object.values(by).filter((k) => k.length >= 2).map((keys) => ({ keys }));
+        this.push();
+        this.toast(s.suggestions.length ? `같은 세팅으로 보이는 묶음 ${s.suggestions.length}개를 찾았습니다. 확인하고 묶어 주세요` : "같은 세팅으로 보이는 컷을 찾지 못했습니다", s.suggestions.length ? "ok" : "info");
+        break;
+      }
+      case "suggest/resolve": {
+        const x = (s.suggestions || [])[b.index];
+        if (!x) break;
+        s.suggestions[b.index] = { keys: [] };
+        if (b.accept) { await this.post("group/create", { keys: x.keys }); this.runAnalysis(); }
+        break;
+      }
+      case "models": if (b.hq) this.toast("미리보기에서는 모델을 내려받지 않습니다"); break;
+      case "check": this.toast("미리보기에서는 Resolve 가 없어 노드를 점검하지 않습니다"); break;
+      case "rescan": case "goto": break;
       default: return { ok: false, error: "unknown action" };
     }
     this.retotal();
