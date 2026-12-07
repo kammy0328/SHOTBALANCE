@@ -35,8 +35,11 @@ SAME_ID = 0.363
 ARCFACE = "w600k_r50.onnx"
 ARCFACE_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
 ARCFACE_SHA = "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"
-ARC_SAME_ID = 0.30        # ArcFace 코사인 유사도 기준 (잠정값. 실제 영상으로 다시 맞춘다)
-ARC_LINK_ID = 0.32
+# ArcFace 코사인 유사도 기준. 실제 작품 한 편(115컷, 얼굴 309개)에서 맞춘 값:
+# 다른 사람끼리의 유사도는 0.04 를 중심으로 표준편차 0.06 이라 0.25 위로는 거의 올라오지 않았다 (추정 오인 2 / 5856쌍)
+ARC_SAME_ID = 0.28
+ARC_LINK_ID = 0.28
+ARC_DUP = 0.45            # 같은 프레임의 두 얼굴이 이만큼 닮았으면 한 얼굴을 두 번 검출한 것이다
 _ARC_TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
                           [41.5493, 92.3655], [70.7299, 92.2041]], np.float32)
 
@@ -214,6 +217,7 @@ class FaceEngine:
             except Exception:  # noqa: BLE001
                 return None
             nrm = float(np.linalg.norm(feat))
+            face["enorm"] = round(nrm, 2)          # 임베딩 크기. 얼굴이 아닌 검출에서 작게 나온다 (기록만 한다)
             return (feat / nrm).tolist() if nrm > 0 else None
 
 

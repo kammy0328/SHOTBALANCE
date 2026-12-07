@@ -11,7 +11,7 @@ from ..color.gamuts import EXPOSURE_W, weighted
 from .faces import FaceEngine, same_threshold, similarity
 
 #: 측정 방식이 바뀌면 올린다. 캐시된 분석 결과가 무효가 된다.
-ANALYSIS_VERSION = 5
+ANALYSIS_VERSION = 6
 
 STAT_SIDE = 480        # 통계용 프레임 긴 변
 FACE_SIDE = 1280       # 얼굴·스킨 측정용 프레임 긴 변
@@ -59,12 +59,16 @@ def _embed_face(engine, code_full: np.ndarray, space: str, det: dict, k: float):
     row[:4] = (x - x0, y - y0, bw, bh)
     row[4:14] = (lm - np.array([x0, y0], np.float32)).reshape(-1)
     row[14] = det["score"]
-    return engine.embed(bgr, dict(row=row, scale=1.0))
+    probe = dict(row=row, scale=1.0)
+    emb = engine.embed(bgr, probe)
+    det["enorm"] = probe.get("enorm")
+    return emb
 
 
 def _cluster(obs: list[dict]) -> list[dict]:
     """대표 프레임들에서 얻은 얼굴 관측을 컷 안의 인물 단위로 묶는다.
     같은 프레임의 두 얼굴은 다른 사람이다. 다른 프레임의 얼굴은 닮았거나, 같은 자리에 있으면서 아주 다르지 않으면 같은 사람이다."""
+    obs = _dedupe(obs)
     groups: list[list[dict]] = []
     for o in sorted(obs, key=lambda x: -x["quality"]):
         best, best_s = None, 0.0
@@ -104,10 +108,34 @@ def _cluster(obs: list[dict]) -> list[dict]:
             rgb_face = [float(v) for v in 2.0 ** ((lf * (ww / ww.sum())[:, None]).sum(axis=0))]
         out.append(dict(_crop=g[0].get("_crop"), rgb=[float(v) for v in rgb], rgb_face=rgb_face, quality=round(q, 3), n=int(sum(m["n"] for m in g)),
                         count=len(g), emb=emb, ident=g[0].get("ident"),
+                        enorm=round(float(np.mean([m["enorm"] for m in g if m.get("enorm")])), 2) if any(m.get("enorm") for m in g) else None,
                         size=float(np.median([m["size"] for m in g])),
                         box=[float(v) for v in g[0]["box"]], clip=float(np.mean([m["clip"] for m in g]))))
     out.sort(key=lambda c: -(c["size"] * c["quality"]))
     return out
+
+
+def _dedupe(obs: list[dict]) -> list[dict]:
+    """같은 프레임에서 한 얼굴을 두 번 검출한 것을 하나로 줄인다 (큰 클로즈업에서 얼굴 안에 작은 얼굴이 또 잡힌다).
+    상자가 크게 겹치거나, 고정밀 임베딩이 다른 사람일 수 없을 만큼 닮았으면 같은 얼굴이다."""
+    from .faces import ARC_DUP
+    keep: list[dict] = []
+    for o in sorted(obs, key=lambda x: -x["quality"]):
+        dup = False
+        for m in keep:
+            if o.get("frame") is None or m.get("frame") != o["frame"] or o.get("ident") is not None:
+                continue
+            a, b = o["box"], m["box"]
+            iw = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+            ih = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+            inside = max(0.0, iw) * max(0.0, ih) / max(min(a[2] * a[3], b[2] * b[3]), 1e-9)
+            arc = o.get("emb") is not None and m.get("emb") is not None and len(o["emb"]) == 512 == len(m["emb"])
+            if inside > 0.6 or (arc and similarity(o, m) >= ARC_DUP):
+                dup = True
+                break
+        if not dup:
+            keep.append(o)
+    return keep
 
 
 def _box_iou(a, b) -> float:
@@ -249,7 +277,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                     emb = _embed_face(engine, code_full, space, d, code_full.shape[1] / w)
                     obs.append(dict(_crop=_face_jpeg(bgr, d["box"]), rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
                                     rgb_face=[v * float(gain) for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
-                                    clip=sk["clip"], ident=None, emb=emb, size=sk["iod"] / w,
+                                    clip=sk["clip"], ident=None, emb=emb, enorm=d.get("enorm"), size=sk["iod"] / w,
                                     box=[d["box"][0] / w, d["box"][1] / h, d["box"][2] / w, d["box"][3] / h]))
             bg = measure.background_chroma(lin_hi[rows, cols], clipped[rows, cols],
                                            [(b[0] - cols.start, b[1] - rows.start, b[2], b[3]) for b in boxes])
