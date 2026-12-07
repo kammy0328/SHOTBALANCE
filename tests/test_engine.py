@@ -389,6 +389,43 @@ def test_values_follow_the_source_after_reedit(tmp_path):
     assert again.cut(k1)["intent"]["exp"] == 0.667
 
 
+def test_strength_and_people(eng):
+    """맞춤 강도와 인물 묶음 고치기."""
+    s = eng.state()
+    studio = next(g for g in s["groups"] if g["name"] == "스튜디오")
+    c = by_name(s, "A001C012")
+    full = c["total"]
+    eng.update_group(studio["id"], strength=0.5)
+    settle(eng)
+    half = by_name(eng.state(), "A001C012")["total"]
+    assert abs(half["auto_exp"] - 0.5 * full["auto_exp"]) < 1e-3 and np.allclose(np.array(half["offset"]), 0.5 * np.array(full["offset"]), atol=1e-5)
+    eng.update_group(studio["id"], strength=1.0)
+    settle(eng)
+    assert by_name(eng.state(), "A001C012")["total"]["slope"] == full["slope"]
+    # 인물: 세 명이 구분돼 있고 얼굴 썸네일이 있다
+    people = studio["people"]
+    assert len(people) == 3 and all(f["thumb"] for p in people for f in p["faces"])
+    n0 = sorted(len(p["faces"]) for p in people)
+    grp = lambda: next(g for g in eng.state()["groups"] if g["id"] == studio["id"])["people"]
+    # 얼굴 하나를 떼어 내면 그 얼굴만 다른 사람이 된다
+    a, b = people[0]["faces"][0], people[0]["faces"][1]
+    eng.set_people(studio["id"], "split", [[a["key"], a["fi"]]])
+    settle(eng)
+    after = grp()
+    assert len(after) == 4 and sorted(len(p["faces"]) for p in after)[0] == 1 and sum(p["edited"] for p in after) == 1
+    # 떼어 낸 얼굴을 원래 인물의 다른 얼굴과 합치면 다시 한 사람이 된다
+    eng.set_people(studio["id"], "merge", [[a["key"], a["fi"]], [b["key"], b["fi"]]])
+    settle(eng)
+    merged = grp()
+    assert sorted(len(p["faces"]) for p in merged) == n0 and sum(p["edited"] for p in merged) == 1
+    eng.set_people(studio["id"], "reset", [])
+    settle(eng)
+    back = grp()
+    assert sorted(len(p["faces"]) for p in back) == n0 and not any(p["edited"] for p in back)
+    assert by_name(eng.state(), "A001C012")["total"]["slope"] == full["slope"]
+    eng.undo_stack.clear()
+
+
 def test_sync_other_timeline(eng):
     """티저처럼 같은 소스를 쓰는 다른 타임라인에 값을 복사한다."""
     s = eng.state()

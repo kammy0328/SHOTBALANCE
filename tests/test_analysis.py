@@ -15,7 +15,7 @@ def analyses():
     for k, (shot, grp, isref, dur) in enumerate(DEMO):
         a, thumb = analyze_clip(lambda s=shot: SyntheticSource(s), 10, 10 + dur,
                                 lambda g, s=shot: s.tagged or s.space, None, name=shot.name)
-        assert set(thumb) == {"", "h", "t"} and all(v[:2] == b"\xff\xd8" for v in thumb.values())
+        assert {"", "h", "t"} <= set(thumb) and {k for k in thumb if k.startswith("f")} == {f"f{n}" for n in range(len(a["faces"]))} and all(v[:2] == b"\xff\xd8" for v in thumb.values())
         assert set(a["edges"]) == {"h", "t"}
         out[k] = a
     return out

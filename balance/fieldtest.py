@@ -80,8 +80,8 @@ def find_offset(baked: str, master: str, cuts: list[tuple[int, int]], lag: int =
     return best, round(1.0 - (rest[-1] if rest else 0.0) / (scores[best] or 1.0), 3)
 
 
-def run(baked: str, xml: str, master: str | None, out_dir: str, spaces: tuple = ("logc3_awg3", "logc4_awg4"),
-        workers: int = 3) -> str:
+def run(baked: str, xml: str, master: str | None, out_dir: str, spaces: tuple = ("logc4_awg4",),
+        workers: int = 3, hq: bool = False) -> str:
     out = Path(out_dir)
     (out / "thumbs").mkdir(parents=True, exist_ok=True)
     progress = out / "progress.txt"
@@ -92,6 +92,13 @@ def run(baked: str, xml: str, master: str | None, out_dir: str, spaces: tuple = 
 
     say(f"ShotBalance {__version__} 현장 테스트 시작")
     cuts = parse_xmeml(xml)
+    if hq:
+        try:
+            from .analysis.faces import fetch_arcface
+            say("고정밀 인물 인식 모델 확인 (없으면 약 290MB 를 받습니다)")
+            fetch_arcface(config.data_dir() / "models")
+        except Exception as e:  # noqa: BLE001
+            say(f"고정밀 모델을 받지 못했습니다: {type(e).__name__}: {e}")
     engine = FaceEngine(config.model_dirs())
     report: dict = {"version": __version__, "baked": baked, "master": master, "xml": xml, "spaces": list(spaces),
                     "n_cuts": len(cuts), "cuts": [], "errors": []}
@@ -110,7 +117,8 @@ def run(baked: str, xml: str, master: str | None, out_dir: str, spaces: tuple = 
         except Exception as e:  # noqa: BLE001
             report["errors"].append(f"master: {type(e).__name__}: {e}")
             master = None
-    say(f"컷 {len(cuts)}개, 얼굴 모델 {'있음' if engine.available else '없음'}")
+    report["recognizer"] = engine.recognizer
+    say(f"컷 {len(cuts)}개, 얼굴 모델 {'있음' if engine.available else '없음'}, 인물 인식 {engine.recognizer}")
 
     def one(i: int) -> dict:
         a, b = cuts[i]

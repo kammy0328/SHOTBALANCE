@@ -8,7 +8,7 @@ import numpy as np
 from ..color import preview, spaces
 from . import encoding, measure, temporal
 from ..color.gamuts import EXPOSURE_W, weighted
-from .faces import SAME_ID, FaceEngine, similarity
+from .faces import FaceEngine, same_threshold, similarity
 
 #: 측정 방식이 바뀌면 올린다. 캐시된 분석 결과가 무효가 된다.
 ANALYSIS_VERSION = 5
@@ -22,6 +22,22 @@ MAX_FACES = 8          # 프레임당 다루는 얼굴 수
 
 class Cancelled(Exception):
     pass
+
+
+def _face_jpeg(bgr: np.ndarray, box) -> bytes | None:
+    """인물 확인용 얼굴 썸네일 (72px)."""
+    import cv2
+    x, y, bw, bh = (float(v) for v in box)
+    h, w = bgr.shape[:2]
+    side = 1.35 * max(bw, bh)
+    cx, cy = x + bw / 2, y + bh / 2
+    x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+    x1, y1 = int(min(w, cx + side / 2)), int(min(h, cy + side / 2))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    ok, buf = cv2.imencode(".jpg", cv2.resize(bgr[y0:y1, x0:x1], (72, 72), interpolation=cv2.INTER_AREA),
+                           [cv2.IMWRITE_JPEG_QUALITY, 82])
+    return buf.tobytes() if ok else None
 
 
 MIN_EMBED_IOD = 18.0       # 원본 해상도에서 눈 사이가 이보다 좁은 얼굴은 인물 구분에 쓰지 않는다 (픽셀)
@@ -60,7 +76,7 @@ def _cluster(obs: list[dict]) -> list[dict]:
             if o.get("ident") is None and (o.get("emb") is None or all(m.get("emb") is None for m in g)):
                 s = 1.0 if near else 0.0                     # 임베딩이 없으면 화면 위치로 묶는다
             elif o.get("ident") is None:
-                s = 1.0 if (s >= SAME_ID or (near and s >= 0.15)) else 0.0
+                s = 1.0 if (s >= same_threshold(o) or (near and s >= 0.15)) else 0.0
             if s > best_s:
                 best, best_s = g, s
         if best is not None and best_s >= 0.5:
@@ -86,7 +102,7 @@ def _cluster(obs: list[dict]) -> list[dict]:
             ww = np.array([q_ for _, q_ in wf], np.float64)
             lf = np.log2(np.maximum(np.array([r_ for r_, _ in wf], np.float64), 1e-6))
             rgb_face = [float(v) for v in 2.0 ** ((lf * (ww / ww.sum())[:, None]).sum(axis=0))]
-        out.append(dict(rgb=[float(v) for v in rgb], rgb_face=rgb_face, quality=round(q, 3), n=int(sum(m["n"] for m in g)),
+        out.append(dict(_crop=g[0].get("_crop"), rgb=[float(v) for v in rgb], rgb_face=rgb_face, quality=round(q, 3), n=int(sum(m["n"] for m in g)),
                         count=len(g), emb=emb, ident=g[0].get("ident"),
                         size=float(np.median([m["size"] for m in g])),
                         box=[float(v) for v in g[0]["box"]], clip=float(np.mean([m["clip"] for m in g]))))
@@ -207,11 +223,12 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             if hints is not None:
                 detector = "hint"
                 boxes = [f["box"] for f in hints[:MAX_FACES]]
+                view = preview.detector_image(lin_hi)
                 for f in hints[:MAX_FACES]:
                     sk = measure.sample_skin(lin_hi, f["lm"], clipped, f.get("score", 0.99))
                     if sk is None:
                         continue
-                    obs.append(dict(rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
+                    obs.append(dict(_crop=_face_jpeg(view, f["box"]), rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
                                     rgb_face=[v * float(gain) for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
                                     clip=sk["clip"], ident=f.get("ident"), emb=None, size=sk["iod"] / w,
                                     box=[f["box"][0] / w, f["box"][1] / h, f["box"][2] / w, f["box"][3] / h]))
@@ -230,7 +247,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                     if code_full is None:
                         code_full = src.read(i, FULL_SIDE) if max(src.info.width, src.info.height) > FACE_SIDE else code_hi
                     emb = _embed_face(engine, code_full, space, d, code_full.shape[1] / w)
-                    obs.append(dict(rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
+                    obs.append(dict(_crop=_face_jpeg(bgr, d["box"]), rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
                                     rgb_face=[v * float(gain) for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
                                     clip=sk["clip"], ident=None, emb=emb, size=sk["iod"] / w,
                                     box=[d["box"][0] / w, d["box"][1] / h, d["box"][2] / w, d["box"][3] / h]))
@@ -239,6 +256,10 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             if bg is not None:
                 bgs.append(bg)
         faces = _cluster(obs)
+        for n, f in enumerate(faces):
+            crop = f.pop("_crop", None)
+            if crop:
+                thumbs[f"f{n}"] = crop
         if bgs:
             merged["chroma_bg"] = [float(np.median([b[0][c] for b in bgs])) for c in range(2)]
             merged["bg_frac"] = float(np.median([b[1] for b in bgs]))
@@ -251,6 +272,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             version=ANALYSIS_VERSION, space=space, guess=g, signal=sig,
             temporal=dict(kind=tmp["kind"], spread=tmp["spread"], rep=round(tmp["rep"], 4)),
             stats=merged, faces=faces, detector=detector, frames=len(order), edges=edges,
+            recognizer=(engine.recognizer if engine is not None and detector == "yunet" else None),
             source=dict(codec=info.codec, pix_fmt=info.pix_fmt, bits=info.bits, width=info.width,
                         height=info.height, fps=round(info.fps, 3), range=info.range_flag,
                         matrix=info.matrix_flag, n_frames=n_total),

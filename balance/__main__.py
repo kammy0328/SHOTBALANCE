@@ -58,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fieldtest", nargs="+", metavar="FILE",
                     help="현장 테스트: <색보정 전 영상> <편집 XML> [색보정 마스터]. Resolve 없이 분석만 돌린다")
     ap.add_argument("--out", type=str, default=None, help="현장 테스트 결과를 둘 폴더")
+    ap.add_argument("--space", type=str, default="logc4_awg4", help="현장 테스트에서 쓸 입력 색공간 id")
+    ap.add_argument("--hq", action="store_true", help="현장 테스트에서 고정밀 인물 인식 모델을 받아 쓴다 (비상업 라이선스)")
     args = ap.parse_args(argv)
     if args.data:
         os.environ["BALANCE_DATA_DIR"] = args.data
@@ -72,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
             baked, xml = args.fieldtest[0], args.fieldtest[1]
             master = args.fieldtest[2] if len(args.fieldtest) > 2 else None
             out = args.out or str(Path(xml).parent / "ShotBalance_fieldtest")
-            z = fieldtest.run(baked, xml, master, out)
+            z = fieldtest.run(baked, xml, master, out, spaces=(args.space,), hq=args.hq)
             _fatal(f"현장 테스트가 끝났습니다. 오류가 아니라 완료 안내입니다.\n\n{z}", 0x40)
             return 0
         except Exception:  # noqa: BLE001

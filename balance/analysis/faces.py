@@ -29,6 +29,65 @@ LINK_ID = 0.40
 LINK_MARGIN = 0.0
 SAME_ID = 0.363
 
+# 고정밀 인물 인식 (선택): InsightFace 의 ArcFace R50 (buffalo_l 묶음의 w600k_r50). SFace 보다 변별력이 높다.
+# 이 모델은 비상업 연구용 라이선스로 배포된다. 그래서 앱에 넣어 배포하지 않고, 사용자가 받기를 눌렀을 때만
+# InsightFace 의 공식 배포처에서 내려받는다.
+ARCFACE = "w600k_r50.onnx"
+ARCFACE_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+ARCFACE_SHA = "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"
+ARC_SAME_ID = 0.30        # ArcFace 코사인 유사도 기준 (잠정값. 실제 영상으로 다시 맞춘다)
+ARC_LINK_ID = 0.32
+_ARC_TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+                          [41.5493, 92.3655], [70.7299, 92.2041]], np.float32)
+
+
+def _is_arc(f: dict) -> bool:
+    e = f.get("emb")
+    return e is not None and len(e) == 512
+
+
+def same_threshold(f: dict) -> float:
+    """한 컷 안에서 같은 인물로 묶는 기준 (임베딩을 뽑은 모델에 따라 다르다)."""
+    return ARC_SAME_ID if _is_arc(f) else SAME_ID
+
+
+def link_threshold(f: dict) -> float:
+    """컷과 컷 사이에서 같은 인물로 잇는 기준."""
+    return ARC_LINK_ID if _is_arc(f) else LINK_ID
+
+
+def fetch_arcface(dest_dir, progress=None) -> str:
+    """고정밀 모델을 받아 dest_dir 에 둔다. 묶음(zip, 약 290MB)에서 인식 모델 하나만 꺼낸다."""
+    import hashlib
+    import tempfile
+    import urllib.request
+    import zipfile
+    dest = os.path.join(str(dest_dir), ARCFACE)
+    if os.path.isfile(dest):
+        return dest
+    os.makedirs(str(dest_dir), exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        zpath = os.path.join(tmp, "pack.zip")
+        with urllib.request.urlopen(ARCFACE_URL, timeout=120) as r, open(zpath, "wb") as f:
+            total, got = int(r.headers.get("Content-Length") or 0), 0
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if progress:
+                    progress(got, total)
+        with zipfile.ZipFile(zpath) as z:
+            data = z.read(ARCFACE)
+    if hashlib.sha256(data).hexdigest() != ARCFACE_SHA:
+        raise ValueError("체크섬이 맞지 않습니다")
+    part = dest + ".part"
+    with open(part, "wb") as f:
+        f.write(data)
+    os.replace(part, dest)
+    return dest
+
 
 def _iou(a, b) -> float:
     ax, ay, aw, ah = a
@@ -49,6 +108,7 @@ class FaceEngine:
         self._lock = threading.Lock()
         self._det = None
         self._rec = None
+        self._arc = None
         self._tried = False
         self.error: str | None = None
 
@@ -67,6 +127,15 @@ class FaceEngine:
     def recognizer_ready(self) -> bool:
         return os.path.isfile(self._path(SFACE))
 
+    @property
+    def hq_ready(self) -> bool:
+        return os.path.isfile(self._path(ARCFACE))
+
+    @property
+    def recognizer(self) -> str | None:
+        """임베딩을 뽑는 모델 이름. 분석 결과에 적어 두고, 모델이 바뀌면 다시 분석한다."""
+        return "arcface" if self.hq_ready else "sface" if self.recognizer_ready else None
+
     def _load(self) -> None:
         if self._tried:
             return
@@ -74,6 +143,8 @@ class FaceEngine:
         try:
             if self.detector_ready:
                 self._det = cv2.FaceDetectorYN.create(self._path(YUNET), "", (320, 320), 0.6, 0.3, 200)
+            if self.hq_ready:
+                self._arc = cv2.dnn.readNetFromONNX(self._path(ARCFACE))
             if self.recognizer_ready:
                 self._rec = cv2.FaceRecognizerSF.create(self._path(SFACE), "")
         except Exception as e:  # noqa: BLE001
@@ -126,13 +197,20 @@ class FaceEngine:
     def embed(self, bgr: np.ndarray, face: dict) -> list[float] | None:
         with self._lock:
             self._load()
-            if self._rec is None:
+            if self._rec is None and self._arc is None:
                 return None
             try:
                 row = face["row"].copy()
                 row[:14] = row[:14] / face["scale"]       # 원본 해상도 좌표로
-                aligned = self._rec.alignCrop(bgr, row)
-                feat = self._rec.feature(aligned).reshape(-1).astype(np.float32)
+                if self._arc is not None:
+                    m, _ = cv2.estimateAffinePartial2D(row[4:14].reshape(5, 2).astype(np.float32), _ARC_TEMPLATE,
+                                                       method=cv2.LMEDS)
+                    aligned = cv2.warpAffine(bgr, m, (112, 112))
+                    self._arc.setInput(cv2.dnn.blobFromImage(aligned, 1 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True))
+                    feat = self._arc.forward().reshape(-1).astype(np.float32)
+                else:
+                    aligned = self._rec.alignCrop(bgr, row)
+                    feat = self._rec.feature(aligned).reshape(-1).astype(np.float32)
             except Exception:  # noqa: BLE001
                 return None
             nrm = float(np.linalg.norm(feat))
@@ -145,6 +223,6 @@ def similarity(a: dict, b: dict) -> float:
     if ia is not None or ib is not None:
         return 1.0 if ia == ib else 0.0
     ea, eb = a.get("emb"), b.get("emb")
-    if ea is None or eb is None:
+    if ea is None or eb is None or len(ea) != len(eb):
         return 0.0
     return float(np.dot(np.asarray(ea, np.float32), np.asarray(eb, np.float32)))

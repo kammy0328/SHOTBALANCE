@@ -6,6 +6,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -256,7 +257,10 @@ class Engine:
         cut = self.by_key.get(key, [None])[0]
         if cut is None:
             return False
-        return a.get("version") != ANALYSIS_VERSION or a.get("space") != self._space_for(cut, a.get("guess"))[0]
+        if a.get("version") != ANALYSIS_VERSION or a.get("space") != self._space_for(cut, a.get("guess"))[0]:
+            return True
+        # 인물 인식 모델이 바뀌면 임베딩을 서로 비교할 수 없다
+        return a.get("detector") == "yunet" and a.get("recognizer") not in (None, self.faces.recognizer)
 
     # ============================================================ 소스
     def _open(self, cut: dict):
@@ -333,24 +337,27 @@ class Engine:
         ci = c["intent"]
         use_exp, use_wb, use_black, use_sat = self._use_flags(c)
         auto = c.get("auto") or {}
-        a_exp = float(auto.get("exp", 0.0)) if use_exp else 0.0
-        a_wb = np.asarray(auto.get("wb", [1, 1, 1]), np.float64) if use_wb else np.ones(3)
+        # 맞춤 강도: 자동값을 얼마나 적용할지. 1 이면 기준 컷과 같게, 0.5 면 차이를 절반만 줄인다
+        # (컷마다 다른 조명을 일부러 남기는 작품용). 게인은 스톱 단위로, 오프셋은 선형으로 줄인다
+        k = float(g.get("strength", 1.0)) if g else 1.0
+        a_exp = k * float(auto.get("exp", 0.0)) if use_exp else 0.0
+        a_wb = np.asarray(auto.get("wb", [1, 1, 1]), np.float64) ** k if use_wb else np.ones(3)
         wb = a_wb * wb_from_intent(gi["temp"] + ci["temp"], gi["tint"] + ci["tint"])
         exp = a_exp + gi["exp"] + ci["exp"]
         slope = (2.0 ** exp) * wb
         offset = np.zeros(3)
         if use_black:
-            slope = slope * np.asarray(auto.get("black_k", [1, 1, 1]), np.float64)
-            offset = (2.0 ** (gi["exp"] + ci["exp"])) * np.asarray(auto.get("black_o", [0, 0, 0]), np.float64)
+            slope = slope * np.asarray(auto.get("black_k", [1, 1, 1]), np.float64) ** k
+            offset = (2.0 ** (gi["exp"] + ci["exp"])) * k * np.asarray(auto.get("black_o", [0, 0, 0]), np.float64)
         sat = 2.0 ** (gi.get("sat", 0.0) + ci.get("sat", 0.0))
         if use_sat:
-            sat *= float(auto.get("sat", 1.0))
+            sat *= float(auto.get("sat", 1.0)) ** k
             if use_wb:                                # 채도를 넣으면 스킨이 제자리에 남도록 게인을 조금 옮긴다
-                slope = slope * np.asarray(auto.get("sat_k", [1, 1, 1]), np.float64)
+                slope = slope * np.asarray(auto.get("sat_k", [1, 1, 1]), np.float64) ** k
         sat = float(np.clip(sat, lut.SAT_MIN, lut.SAT_MAX))
         return dict(exp=round(exp, 4), wb=[round(float(v), 5) for v in wb],
                     slope=[round(float(v), 6) for v in slope], offset=[round(float(v), 6) for v in offset],
-                    black=round(float(auto.get("black", 0.0)), 5) if use_black else 0.0, sat=round(sat, 4),
+                    black=round(k * float(auto.get("black", 0.0)), 5) if use_black else 0.0, sat=round(sat, 4),
                     auto_exp=round(a_exp, 4), group_exp=round(gi["exp"], 4), cut_exp=round(ci["exp"], 4),
                     use_exp=use_exp, use_wb=use_wb, use_black=use_black, use_sat=use_sat, locked=False)
 
@@ -474,6 +481,53 @@ class Engine:
         """재생헤드를 컷 가운데로, at_start 면 컷이 시작하는 프레임(경계)으로."""
         if self.session is not None and self.store is not None and self.store.settings["follow_selection"]:
             self.rworker.submit(self.session.goto, cut_id, at_start)
+
+    # ================================================================ 인물
+    def _people(self, gid: str) -> list[dict]:
+        """그룹에서 구분한 인물과, 각 인물로 묶인 얼굴들 (얼굴이 많은 인물부터)."""
+        out: dict[int, dict] = {}
+        for k in self._group_keys(gid):
+            c, entry = self.store.cuts[k], self.store.analysis.get(k) or {}
+            labels = c.get("people") or {}
+            for fi, g in (c.get("auto") or {}).get("people", []):
+                name = entry.get(f"thumb_f{fi}")
+                p = out.setdefault(g, {"id": g, "faces": [], "edited": False})
+                p["faces"].append({"key": k, "fi": fi, "index": self._order(k),
+                                   "thumb": f"thumb/{name}?v={entry.get('t', 0)}" if name else None})
+                p["edited"] = p["edited"] or str(fi) in labels
+        return sorted(out.values(), key=lambda p: -len(p["faces"]))
+
+    def set_people(self, gid: str, action: str, faces: list) -> None:
+        """그룹 안의 인물 묶음을 사람이 고친다. faces: [[컷 키, 얼굴 번호], …]
+        merge: 고른 얼굴들이 속한 인물을 모두 한 사람으로.  split: 고른 얼굴을 각각 다른 사람으로 떼어 낸다.
+        reset: 이 그룹에서 사람이 고친 것을 모두 지운다."""
+        with self.lock:
+            if self.store is None or gid not in self.store.groups:
+                return
+            keys = self._group_keys(gid)
+            picked = [(str(k), int(n)) for k, n in faces if str(k) in keys]
+            self._push_undo()
+            if action == "reset":
+                for k in keys:
+                    self.store.cuts[k]["people"] = {}
+            elif action == "split":
+                for k, n in picked:
+                    self.store.cuts[k].setdefault("people", {})[str(n)] = "solo:" + uuid.uuid4().hex[:8]
+            elif action == "merge" and picked:
+                def who(k, n):
+                    return next((g for fi, g in (self.store.cuts[k].get("auto") or {}).get("people", []) if fi == n), None)
+                gids = {who(k, n) for k, n in picked} - {None}
+                members = [(k, fi) for k in keys for fi, g in (self.store.cuts[k].get("auto") or {}).get("people", [])
+                           if g in gids] + picked
+                old = [self.store.cuts[k].get("people", {}).get(str(n), "") for k, n in members]
+                label = next((v for v in old if v.startswith("p:")), "p:" + uuid.uuid4().hex[:8])
+                for k, n in members:
+                    self.store.cuts[k].setdefault("people", {})[str(n)] = label
+            else:
+                return
+            self._rematch({gid})
+        self._bump()
+        self._schedule_apply()
 
     # ======================================================== 다른 타임라인
     def sync_timelines(self, ids: list[str]) -> None:
@@ -607,7 +661,7 @@ class Engine:
         self._bump()
         self._schedule_apply()
 
-    def update_group(self, gid: str, name=None, mode=None, ref=..., color=None) -> None:
+    def update_group(self, gid: str, name=None, mode=None, ref=..., color=None, strength=None) -> None:
         with self.lock:
             g = self.store.groups.get(gid) if self.store else None
             if g is None:
@@ -618,6 +672,8 @@ class Engine:
                 g["name"] = str(name).strip()[:40]
             if color is not None:
                 g["color"] = str(color)
+            if strength is not None:
+                g["strength"] = round(float(np.clip(float(strength), 0.0, 1.0)), 2)
             if mode in ("reference", "median") and mode != g["mode"]:
                 g["mode"], rematch = mode, True
             if ref is not ... and ref != g.get("ref"):
@@ -679,6 +735,10 @@ class Engine:
                 a = self._analysis(k)
                 if a is not None and self._is_stale(k):
                     a = None
+                if a is not None:
+                    labels = self.store.cuts[k].get("people") or {}
+                    a = {**a, "faces": [{**f, "fi": n, **({"ident": labels[str(n)]} if str(n) in labels else {})}
+                                        for n, f in enumerate(a.get("faces", []))]}
                 shots.append(ShotIn(k, self._order(k), a, excluded=bool(self.store.cuts[k].get("excluded")),
                                     name=self.by_key[k][0]["src_name"]))
             if not any(s.analysis is not None for s in shots):
@@ -731,6 +791,9 @@ class Engine:
                                      lambda g: self._space_for(cut, g)[0], self.faces, name=cut["src_name"],
                                      cancel=lambda: job["cancel"])
             entry = {"a": a, "t": int(time.time())}
+            with self.lock:
+                if key in self.store.cuts:
+                    self.store.cuts[key]["people"] = {}       # 얼굴 번호가 새로 매겨지므로 사람이 고친 것은 지운다
             for kind, data in thumbs.items():
                 name = self._thumb_name(key, kind)
                 (self.cache / "thumbs" / name).write_bytes(data)
@@ -905,13 +968,37 @@ class Engine:
         self._schedule_apply()
 
     # ============================================================== 모델
-    def download_models(self) -> None:
+    def download_models(self, hq: bool = False) -> None:
+        """hq: 고정밀 인물 인식 모델(ArcFace, 비상업 라이선스)을 받는다."""
         with self.lock:
             if self.job is not None:
                 return
-            self.job = {"kind": "models", "total": 2, "done": 0, "active": [], "cancel": False}
+            self.job = {"kind": "models", "total": 100 if hq else 2, "done": 0, "active": [], "cancel": False}
         self._bump(save=False)
-        threading.Thread(target=self._download_models, daemon=True, name="models").start()
+        threading.Thread(target=self._download_hq if hq else self._download_models, daemon=True, name="models").start()
+
+    def _download_hq(self) -> None:
+        from .analysis.faces import fetch_arcface
+        err = None
+
+        def progress(got: int, total: int) -> None:
+            pct = int(95 * got / total) if total else 0
+            if pct != self.job["done"]:
+                with self.lock:
+                    self.job["done"] = pct
+                self._bump(save=False)
+        try:
+            fetch_arcface(config.data_dir() / "models", progress)
+        except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {str(e)[:80]}"
+        with self.lock:
+            self.job = None
+            self.faces = FaceEngine(config.model_dirs())
+            if err is None:
+                self._rematch(set(self.store.groups) if self.store else set())
+        self._bump(save=False)
+        self._toast("고정밀 모델을 받지 못했습니다 (" + err + ")" if err else
+                    "고정밀 인물 인식 모델을 준비했습니다. 자동 매칭을 다시 누르면 이 모델로 분석합니다", "error" if err else "ok")
 
     def _download_models(self) -> None:
         dest = config.data_dir() / "models"
@@ -948,7 +1035,8 @@ class Engine:
                     "conn": dict(self.conn), "job": None, "groups": [], "cuts": [], "settings": {},
                     "timelines": [dict(t) for t in self.timelines],
                     "spaces": spaces.options(), "can_undo": False, "can_redo": False,
-                    "models": {"detector": self.faces.detector_ready, "recognizer": self.faces.recognizer_ready},
+                    "models": {"detector": self.faces.detector_ready, "recognizer": self.faces.recognizer_ready,
+                               "hq": self.faces.hq_ready},
                     "steps": {"exp": config.EXP_STEP, "exp_fine": config.EXP_STEP_FINE,
                               "exp_coarse": config.EXP_STEP_COARSE, "wb": config.WB_STEP, "sat": config.SAT_STEP},
                     "densities": list(lut.DENSITIES), "lut_error": self.lut_error}
@@ -1013,9 +1101,10 @@ class Engine:
                 info = g.get("info") or {}
                 base["groups"].append({"id": gid, "name": g["name"], "color": g["color"], "mode": g["mode"],
                                        "ref": g.get("ref"), "intent": dict(g["intent"]), **n,
+                                       "strength": float(g.get("strength", 1.0)),
                                        "identities": info.get("identities", 0), "ref_used": info.get("ref"),
                                "black": info.get("black"), "cameras": info.get("cameras", []),
-                               "cameras_by": info.get("cameras_by"),
+                               "cameras_by": info.get("cameras_by"), "people": self._people(gid),
                                        "bridge": info.get("bridge")})
             return base
 
