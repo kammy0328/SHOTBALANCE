@@ -283,6 +283,7 @@ export class DemoApi {
         this.remember();
         if (b.name) g.name = String(b.name).slice(0, 40);
         if (b.mode) g.mode = b.mode;
+        if (b.method) { g.method = b.method; if (b.method === "edge") this.toast("미리보기에서는 맞추는 방식을 바꿔도 값이 달라지지 않습니다"); }
         if (b.strength != null) g.strength = Math.max(0, Math.min(1, Number(b.strength)));
         if ("ref" in b) { g.ref = b.ref; if (b.ref) g.mode = "reference"; }
         this.rematch(g.id);

@@ -72,6 +72,7 @@ export class Thumbs {
     // fetch → 비트맵으로 읽는다 (샌드박스된 프레임에서도 자기 파일은 읽을 수 있다)
     const use = (bmp, w, h) => {
       if (it.url !== url) return;
+      if (it.main) { it.main = null; it.tile = null; it.scrubUrl = null; }      // 훑어보는 중에 원본이 바뀌면 훑어보기를 끝낸다
       if (it.canvas.width !== w || it.canvas.height !== h) { it.canvas.width = w; it.canvas.height = h; }
       it.ctx.drawImage(bmp, 0, 0);
       try {
@@ -97,6 +98,54 @@ export class Thumbs {
         viaImg(URL.createObjectURL(blob), true);
       })
       .catch(() => viaImg(url, false));
+  }
+
+  /** 훑어보기: 필름스트립(가로로 n 장 붙인 그림)의 k 번째 프레임을 같은 보정으로 보여 준다. */
+  scrub(id, url, n, k) {
+    const it = this.items.get(id);
+    if (!it || !(it.src || it.main) || n < 2) return;
+    it.scrubUrl = url;
+    const show = (st) => {
+      if (it.scrubUrl !== url) return;
+      const tw = Math.floor(st.w / n), th = st.h, kk = Math.max(0, Math.min(n - 1, k));
+      if (!it.main) it.main = { src: it.src, w: it.canvas.width, h: it.canvas.height };
+      if (it.canvas.width !== tw || it.canvas.height !== th) { it.canvas.width = tw; it.canvas.height = th; }
+      if (!it.tile || it.tile.length !== tw * th * 4) { it.tile = new Uint8ClampedArray(tw * th * 4); it.out = it.ctx.createImageData(tw, th); }
+      for (let y = 0; y < th; y++) {
+        const o = (y * st.w + kk * tw) * 4;
+        it.tile.set(st.data.subarray(o, o + tw * 4), y * tw * 4);
+      }
+      it.src = it.tile;
+      this._draw(it, true);
+    };
+    if (it.strip && it.strip.url === url) { it.strip.k = k; if (it.strip.data) show(it.strip); return; }
+    const st = it.strip = { url, data: null, k };
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      const cv = document.createElement("canvas");
+      cv.width = img.naturalWidth; cv.height = img.naturalHeight;
+      const cx = cv.getContext("2d");
+      cx.drawImage(img, 0, 0);
+      try { st.data = cx.getImageData(0, 0, cv.width, cv.height).data; } catch { return; }
+      st.w = cv.width; st.h = cv.height;
+      k = st.k;
+      if (it.strip === st) show(st);
+    };
+    img.src = url;
+  }
+
+  endScrub(id) {
+    const it = this.items.get(id);
+    if (!it) return;
+    it.scrubUrl = null;
+    if (!it.main) return;
+    const m = it.main;
+    it.main = null; it.tile = null;
+    if (it.canvas.width !== m.w || it.canvas.height !== m.h) { it.canvas.width = m.w; it.canvas.height = m.h; }
+    it.out = it.ctx.createImageData(m.w, m.h);
+    it.src = m.src;
+    this._draw(it, true);
   }
 
   /** 게인 [r, g, b] 와 오프셋 [r, g, b] (선형. L' = gain·L + offset). animate 면 부드럽게 넘어간다. */

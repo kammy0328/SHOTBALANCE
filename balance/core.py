@@ -312,15 +312,17 @@ class Engine:
         auto, st = c.get("auto"), self.store.settings
         if not auto or c.get("excluded") or auto.get("method") in ("none", "excluded"):
             return False, False, False, False
-        use_exp = c["use_exp"] if c.get("use_exp") is not None else (auto["exp_apply"] or st["apply_low"])
+        # 신뢰도가 낮은 값도 쓰는 설정. 다만 한계를 넘어 잘린 값은 입력 색공간이 틀렸을 가능성이 커서 쓰지 않는다
+        low = bool(st["apply_low"]) and "clamped" not in (auto.get("notes") or [])
+        use_exp = c["use_exp"] if c.get("use_exp") is not None else (auto["exp_apply"] or low)
         has_wb = auto.get("wb_method") not in ("none", None)
-        use_wb = c["use_wb"] if c.get("use_wb") is not None else (auto["wb_apply"] or (st["apply_low"] and has_wb))
+        use_wb = c["use_wb"] if c.get("use_wb") is not None else (auto["wb_apply"] or (low and has_wb))
         has_black = auto.get("black_method") in ("ref", "floor")
-        use_black = c["use_black"] if c.get("use_black") is not None else (auto.get("black_apply") or st["apply_low"])
+        use_black = c["use_black"] if c.get("use_black") is not None else (auto.get("black_apply") or low)
         # 블랙은 노출을 맞춘 상태를 전제로 한 값이고, 선형 Offset 으로만 정확하게 쓸 수 있다
         use_black = bool(use_black and has_black and use_exp and st["black_enabled"] and st["apply_mode"] == "linear_gain")
         has_sat = auto.get("sat_method") in ("ref", "camera")
-        use_sat = c["use_sat"] if c.get("use_sat") is not None else (auto.get("sat_apply") or st["apply_low"])
+        use_sat = c["use_sat"] if c.get("use_sat") is not None else (auto.get("sat_apply") or low)
         use_sat = bool(use_sat and has_sat and use_exp and st["sat_enabled"])
         return bool(use_exp), bool(use_wb and st["wb_enabled"] and has_wb), use_black, use_sat
 
@@ -523,6 +525,95 @@ class Engine:
 
         self.rworker.submit(run)
 
+    # ======================================================= 노드 일괄 관리
+    def set_nodes(self, which: str, enabled: bool, keys=None) -> None:
+        """NR · Grain 노드를 모든 컷(또는 고른 컷)에서 켜거나 끈다. which: 'nr' | 'grain'"""
+        with self.lock:
+            if self.session is None or self.store is None or which not in ("nr", "grain"):
+                return
+            label = self.store.settings[f"{which}_label"]
+            ids = None if keys is None else [c["id"] for k in keys for c in self.by_key.get(k, [])]
+
+        def run():
+            done, missing = self.session.set_nodes_enabled(label, enabled, ids)
+            word = "켰습니다" if enabled else "껐습니다"
+            if not done:
+                self._toast(f"라벨이 {label} 인 노드를 찾지 못했습니다. 설정에서 라벨을 확인하세요 (Resolve 19 이상 필요)", "warn")
+            else:
+                self._toast(f"{label} 노드를 {done}컷에서 {word}" + (f" ({missing}컷에는 노드가 없음)" if missing else ""), "ok")
+
+        self.rworker.submit(run)
+
+    def auto_nr(self, threshold: float) -> None:
+        """측정한 노이즈가 threshold 이상인 컷만 NR 노드를 켜고 나머지는 끈다 (분석된 컷만)."""
+        with self.lock:
+            if self.session is None or self.store is None:
+                return
+            label = self.store.settings["nr_label"]
+            on, off = [], []
+            for k, cuts in self.by_key.items():
+                a = self._analysis(k)
+                nz = (a or {}).get("stats", {}).get("noise")
+                if nz is None:
+                    continue
+                (on if nz >= threshold else off).extend(c["id"] for c in cuts)
+
+        def run():
+            a, _ = self.session.set_nodes_enabled(label, True, on) if on else (0, 0)
+            b, _ = self.session.set_nodes_enabled(label, False, off) if off else (0, 0)
+            if not (a or b):
+                self._toast(f"라벨이 {label} 인 노드를 찾지 못했거나 분석된 컷이 없습니다", "warn")
+            else:
+                self._toast(f"{label}: 노이즈가 많은 {a}컷은 켜고 {b}컷은 껐습니다", "ok")
+
+        self.rworker.submit(run)
+
+    def analyze_all(self) -> None:
+        """그룹과 상관없이 읽을 수 있는 모든 컷을 분석한다 (노이즈 측정 · 훑어보기용)."""
+        with self.lock:
+            if self.store is None or self.job is not None:
+                return
+            targets = [k for k in self.by_key if self.by_key[k][0]["media_ok"] and (self._analysis(k) is None or self._is_stale(k))]
+            if not targets:
+                self._toast("모든 컷이 이미 분석돼 있습니다")
+                return
+            self.job = {"kind": "analyze", "total": len(targets), "done": 0, "active": [], "cancel": False,
+                        "groups": [], "started": time.time()}
+        self._bump(save=False)
+
+        def run():
+            try:
+                with ThreadPoolExecutor(max_workers=self.n_workers, thread_name_prefix="analyze") as ex:
+                    for f in as_completed([ex.submit(self._analyze_key, k) for k in targets]):
+                        f.result()
+            finally:
+                with self.lock:
+                    self.job = None
+                self._bump()
+
+        threading.Thread(target=run, daemon=True, name="analyze-all").start()
+
+    def export_groups(self) -> None:
+        """ShotBalance 그룹을 Resolve 의 컬러 그룹으로 내보낸다."""
+        with self.lock:
+            if self.session is None or self.store is None:
+                return
+            groups = {g["name"]: [c["id"] for k in self._group_keys(gid) for c in self.by_key.get(k, [])]
+                      for gid, g in self.store.groups.items()}
+            groups = {n: ids for n, ids in groups.items() if ids}
+        if not groups:
+            self._toast("내보낼 그룹이 없습니다")
+            return
+
+        def run():
+            ng, nc = self.session.export_groups(groups)
+            if nc:
+                self._toast(f"Resolve 컬러 그룹 {ng}개에 {nc}컷을 넣었습니다", "ok")
+            else:
+                self._toast("Resolve 에 그룹을 만들지 못했습니다 (Resolve 19 이상에서 됩니다)", "warn")
+
+        self.rworker.submit(run)
+
     # ================================================================ 인물
     def _people(self, gid: str) -> list[dict]:
         """그룹에서 구분한 인물과, 각 인물로 묶인 얼굴들 (얼굴이 많은 인물부터)."""
@@ -702,7 +793,7 @@ class Engine:
         self._bump()
         self._schedule_apply()
 
-    def update_group(self, gid: str, name=None, mode=None, ref=..., color=None, strength=None) -> None:
+    def update_group(self, gid: str, name=None, mode=None, ref=..., color=None, strength=None, method=None) -> None:
         with self.lock:
             g = self.store.groups.get(gid) if self.store else None
             if g is None:
@@ -715,6 +806,8 @@ class Engine:
                 g["color"] = str(color)
             if strength is not None:
                 g["strength"] = round(float(np.clip(float(strength), 0.0, 1.0)), 2)
+            if method in ("level", "edge") and method != g.get("method", "level"):
+                g["method"], rematch = method, True
             if mode in ("reference", "median") and mode != g["mode"]:
                 g["mode"], rematch = mode, True
             if ref is not ... and ref != g.get("ref"):
@@ -784,7 +877,8 @@ class Engine:
                                     name=self.by_key[k][0]["src_name"]))
             if not any(s.analysis is not None for s in shots):
                 continue
-            res, info = match_group(shots, g.get("ref"), g.get("mode", "reference"))
+            # 맞추는 방식: level = 그룹 전체를 기준과 같게, edge = 앞 컷의 끝과 뒤 컷의 처음을 잇는다
+            res, info = match_group(shots, g.get("ref"), "continuity" if g.get("method") == "edge" else g.get("mode", "reference"))
             for k in keys:
                 self.store.cuts[k]["auto"] = res[k] if (self._analysis(k) is not None and not self._is_stale(k)) else None
             g["info"] = info
@@ -1171,6 +1265,12 @@ class Engine:
                     "thumb_head": f"thumb/{entry['thumb_h']}?v={entry.get('t', 0)}" if entry.get("thumb_h") else None,
                     "thumb_tail": f"thumb/{entry['thumb_t']}?v={entry.get('t', 0)}" if entry.get("thumb_t") else None,
                     "edge": (a.get("edges") if a and not stale else None),
+                    "fade": (a.get("fade") if a and not stale else None),
+                    "noise": (a.get("stats", {}).get("noise") if a and not stale else None),
+                    "has_nr": st.settings["nr_label"].strip().lower() in (cut.get("labels") or []),
+                    "has_grain": st.settings["grain_label"].strip().lower() in (cut.get("labels") or []),
+                    "strip": ({"url": f"thumb/{entry['thumb_s']}?v={entry.get('t', 0)}", "at": a.get("strip") or []}
+                              if a and entry.get("thumb_s") and a.get("strip") else None),
                     "media_ok": cut["media_ok"], "media_note": cut.get("media_note") or entry.get("error"),
                     "node": cut.get("node_index") is not None, "match_node": cut.get("match_index") is not None,
                     "retimed": bool(cut.get("retimed")),
@@ -1202,7 +1302,7 @@ class Engine:
                 info = g.get("info") or {}
                 base["groups"].append({"id": gid, "name": g["name"], "color": g["color"], "mode": g["mode"],
                                        "ref": g.get("ref"), "intent": dict(g["intent"]), **n,
-                                       "strength": float(g.get("strength", 1.0)),
+                                       "strength": float(g.get("strength", 1.0)), "method": g.get("method", "level"),
                                        "identities": info.get("identities", 0), "ref_used": info.get("ref"),
                                "black": info.get("black"), "cameras": info.get("cameras", []),
                                "cameras_by": info.get("cameras_by"), "people": self._people(gid),

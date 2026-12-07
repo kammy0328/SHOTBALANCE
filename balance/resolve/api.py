@@ -198,6 +198,7 @@ class ResolveSession:
                 name = str(props.get("File Name", "") or os.path.basename(path) or _call(item, "GetName", default="clip"))
                 uid = str(_call(item, "GetUniqueId", default="") or f"v{t}:{start}")
                 labels = self._node_labels(item)
+                low = [lb.strip().lower() for lb in labels]
                 node = next((i + 1 for i, lb in enumerate(labels) if lb.strip().lower() == want), None)
                 match = next((i + 1 for i, lb in enumerate(labels) if lb.strip().lower() == want_match), None)
                 group = _call(item, "GetColorGroup", default=None)
@@ -214,7 +215,7 @@ class ResolveSession:
                     data_level=str(props.get("Data Level", "") or "") or None,
                     clip_color=str(_call(item, "GetClipColor", default="") or "") or None,
                     resolve_group=str(_call(group, "GetName", default="")) or None if group else None,
-                    node_index=node, match_index=match, node_count=len(labels)))
+                    node_index=node, match_index=match, node_count=len(labels), labels=low))
         found.sort(key=lambda c: (c["start"], c["track"]))
         for i, c in enumerate(found, 1):
             c["index"] = i
@@ -305,6 +306,41 @@ class ResolveSession:
     def refresh_luts(self) -> bool:
         """새로 만든 LUT 파일을 Resolve 가 찾도록 목록을 다시 읽게 한다."""
         return bool(_call(self._project(), "RefreshLUTList", default=False))
+
+    def set_nodes_enabled(self, label: str, enabled: bool, cut_ids=None) -> tuple[int, int]:
+        """라벨이 label 인 노드를 켜거나 끈다 (대소문자 무시, 한 컷에 여러 개면 전부). cut_ids 가 없으면 모든 컷.
+        (바꾼 컷 수, 그 라벨의 노드가 없는 컷 수). Graph.SetNodeEnabled 는 Resolve 19 부터 있다."""
+        want = label.strip().lower()
+        done = missing = 0
+        for cid in (cut_ids if cut_ids is not None else list(self._items)):
+            item = self._items.get(cid)
+            if item is None:
+                continue
+            graph = _call(item, "GetNodeGraph", default=None)
+            idx = [i + 1 for i, lb in enumerate(self._node_labels(item)) if lb.strip().lower() == want]
+            if not idx or not graph:
+                missing += 1
+                continue
+            ok = [bool(_call(graph, "SetNodeEnabled", i, bool(enabled), default=False)) for i in idx]
+            done += 1 if all(ok) else 0
+        return done, missing
+
+    def export_groups(self, groups: dict[str, list[str]]) -> tuple[int, int]:
+        """ShotBalance 그룹을 Resolve 의 컬러 그룹으로 내보낸다. 같은 이름의 그룹이 있으면 그 그룹에 넣는다.
+        (만들거나 쓴 그룹 수, 넣은 컷 수). 컬러 그룹 API 는 Resolve 19 부터 있다."""
+        project = self._project()
+        have = {str(_call(g, "GetName", default="")): g for g in (_call(project, "GetColorGroupsList", default=None) or [])}
+        ng = nc = 0
+        for name, ids in groups.items():
+            grp = have.get(name) or _call(project, "AddColorGroup", name, default=None)
+            if not grp:
+                continue
+            ng += 1
+            for cid in ids:
+                item = self._items.get(cid)
+                if item is not None and _call(item, "AssignToColorGroup", grp, default=False):
+                    nc += 1
+        return ng, nc
 
     def export_still(self, path) -> bool:
         """지금 재생헤드 프레임을 (그레이딩이 적용된 그대로) 파일로 내보낸다."""

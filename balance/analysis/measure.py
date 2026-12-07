@@ -138,6 +138,21 @@ def background_chroma(lin: np.ndarray, clipped: np.ndarray | None, boxes: list) 
     return [float(c[0]), float(c[1])], float(near.sum() / (h * w))
 
 
+def noise_level(code_a: np.ndarray, code_b: np.ndarray, block: int = 16) -> float | None:
+    """이어진 두 프레임의 차이에서 노이즈 크기를 어림한다 (코드값 단위의 표준편차).
+    움직임이나 조명 변화가 섞인 블록은 차이가 크므로, 블록별 표준편차 가운데 낮은 쪽(20%)을 쓴다.
+    줄인 화면에서 재므로 절대값이 아니라 컷끼리 견주는 값이다."""
+    rows, cols = content_slice(code_a)
+    d = (weighted(code_a, _LUMA) - weighted(code_b, _LUMA))[rows, cols]
+    h, w = d.shape
+    h, w = h - h % block, w - w % block
+    if h < block * 4 or w < block * 4:
+        return None
+    blk = d[:h, :w].reshape(h // block, block, w // block, block)
+    sd = (blk - blk.mean(axis=(1, 3), keepdims=True)).std(axis=(1, 3)).ravel()
+    return float(np.percentile(sd, 20) / np.sqrt(2.0))
+
+
 def signal_stats(code: np.ndarray) -> dict:
     """코드값 신호 통계 (입력 색공간 추정용). 선형화 전의 값으로 계산한다."""
     luma = weighted(code, _LUMA)

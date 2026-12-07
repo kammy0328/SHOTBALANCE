@@ -39,6 +39,9 @@ class MatchOptions:
     sat_split: float = 0.15       # 메타데이터가 같을 때, 채도 추정값이 이만큼(log2, 약 11%) 벌어져야 다른 카메라로 본다
     sat_min_bg: float = 0.10      # 배경색이 화면의 이 비율 이상을 차지해야 채도 기준으로 쓴다
     sat_limit: float = 0.6        # 자동 채도 한계 (log2. 0.66배 ~ 1.5배)
+    edge_prior: float = 0.02      # 컷 경계 맞춤: 원래 값에서 벗어나지 않으려는 힘 (경계 하나의 무게가 1 안팎)
+    edge_max: float = 2.0         # 컷 경계 맞춤: 경계의 차이가 이보다 크면 카메라 차이가 아니라 조명이 바뀐 것으로 보고 잇지 않는다
+    edge_huber: float = 0.4       # 컷 경계 맞춤: 이보다 크게 어긋나는 경계는 조명이 바뀐 것으로 보고 덜 믿는다 (스톱)
 
 
 @dataclass
@@ -192,6 +195,113 @@ def _anchor_delta(target: dict, st: dict) -> tuple[float, float]:
     return float(np.median(d)), float(np.ptp(d))
 
 
+def _edge_faces(part: dict | None, opts: MatchOptions) -> list[dict]:
+    return _usable_faces(part or {}, opts)
+
+
+def solve_edges(usable: list[ShotIn], pin: str | None, opts: MatchOptions) -> tuple[dict, dict]:
+    """컷 경계 맞춤. 앞 컷의 끝과 뒤 컷의 처음이 이어지도록 컷마다 채널별 게인(log2)을 구한다.
+
+    같은 순간의 같은 조명 아래라면 컷이 바뀌어도 같은 인물의 스킨은 같아야 한다 (라이브 · 멀티캠).
+    그래서 경계 양쪽에 같은 인물이 있으면 그 스킨 차이를 가장 믿고, 없으면 화면 분포의 차이를 약하게 쓴다.
+    경계마다 '뒤 컷 − 앞 컷 = 차이' 식 하나가 나오고, 전체를 최소제곱으로 푼다. 크게 어긋나는 경계는
+    (컷 사이에 조명이 실제로 바뀐 곳) 반복하면서 무게를 줄인다. 페이드가 걸린 쪽은 잇지 않는다.
+
+    돌려주는 것: {컷 id: 게인(3)}, {컷 id: {kind: skin|scene|none, resid, q, notes}}
+    """
+    order = sorted(usable, key=lambda s: s.order)
+    idx = {s.id: n for n, s in enumerate(order)}
+    n = len(order)
+    eqs: list[dict] = []
+    broken: set[str] = set()
+    for a, b in zip(order, order[1:]):
+        gap = b.order - a.order
+        if gap > 3:
+            continue
+        aa, ab = a.analysis, b.analysis
+        if (aa.get("fade") or {}).get("out") or (ab.get("fade") or {}).get("in"):
+            continue                                   # 페이드로 넘어가는 곳은 이어 맞출 것이 없다
+        tail, head = aa.get("tail"), ab.get("head")
+        if not tail or not head:
+            continue
+        wgap = 1.0 if gap == 1 else 0.4
+        ft, fh = _edge_faces(tail, opts), _edge_faces(head, opts)
+        cand = sorted(((similarity(x, y), i, j) for i, x in enumerate(ft) for j, y in enumerate(fh)), reverse=True)
+        used_t, used_h, skin = set(), set(), 0
+        for sim, i, j in cand:
+            if sim < link_threshold(ft[i]) or i in used_t or j in used_h:
+                continue
+            used_t.add(i)
+            used_h.add(j)
+            d = np.log2(np.asarray(ft[i]["rgb"], np.float64)) - np.log2(np.asarray(fh[j]["rgb"], np.float64))
+            if float(np.max(np.abs(d))) > opts.edge_max:
+                # 한 줄로 이어진 컷들은 어떤 차이든 그대로 메울 수 있어서, 너무 큰 차이는 여기서 끊어야 한다
+                broken.update((a.id, b.id))
+                skin += 1
+                continue
+            q = float(min(ft[i]["quality"], fh[j]["quality"]))
+            eqs.append(dict(a=a.id, b=b.id, d=d, w=wgap * 2.0 * q, kind="skin", q=q))
+            skin += 1
+        est, agree = _anchor_delta(tail["stats"], head["stats"])
+        if abs(est) > opts.edge_max:
+            if not skin:
+                broken.update((a.id, b.id))
+            continue
+        w = wgap * (0.5 if agree <= opts.anchor_agree else 0.1) * (0.3 if skin else 1.0)
+        eqs.append(dict(a=a.id, b=b.id, d=np.full(3, est), w=w, kind="scene", q=agree))
+
+    g = np.zeros((n, 3))
+    for _ in range(5):
+        A = np.eye(n) * opts.edge_prior
+        rhs = np.zeros((n, 3))
+        if pin in idx:
+            A[idx[pin], idx[pin]] += 1e4
+        for e in eqs:
+            i, j = idx[e["a"]], idx[e["b"]]
+            r = float(np.max(np.abs(g[j] - g[i] - e["d"])))
+            w = e["w"] * min(1.0, opts.edge_huber / max(r, 1e-9))
+            e["resid"], e["weff"] = r, w
+            A[i, i] += w
+            A[j, j] += w
+            A[i, j] -= w
+            A[j, i] -= w
+            rhs[j] += w * e["d"]
+            rhs[i] -= w * e["d"]
+        g = np.linalg.solve(A, rhs)
+    for e in eqs:
+        e["resid"] = float(np.max(np.abs(g[idx[e["b"]]] - g[idx[e["a"]]] - e["d"])))
+
+    link: dict[str, dict] = {}
+    for s in order:
+        mine = [e for e in eqs if s.id in (e["a"], e["b"])]
+        skin = [e for e in mine if e["kind"] == "skin"]
+        scene = [e for e in mine if e["kind"] == "scene" and e["q"] <= opts.anchor_agree]
+        notes: list[str] = []
+        fd = s.analysis.get("fade") or {}
+        if fd.get("in"):
+            notes.append("fade_in")
+        if fd.get("out"):
+            notes.append("fade_out")
+        if skin:
+            best = min(skin, key=lambda e: e["resid"])
+            kind, resid, q = "skin", best["resid"], best["q"]
+            if all(e["resid"] > opts.edge_huber for e in skin):
+                notes.append("edge_conflict")
+            if s.id in broken:
+                notes.append("edge_break")
+        elif scene:
+            best = min(scene, key=lambda e: e["resid"])
+            kind, resid, q = "scene", best["resid"], 0.0
+            notes.append("edge_no_person")
+            if s.id in broken:
+                notes.append("edge_break")
+        else:
+            kind, resid, q = "none", 0.0, 0.0
+            notes.append("edge_break" if s.id in broken else "edge_none" if mine else "edge_alone")
+        link[s.id] = dict(kind=kind, resid=resid, q=q, notes=notes)
+    return {s.id: g[idx[s.id]] for s in order}, link
+
+
 def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference",
                 opts: MatchOptions | None = None) -> tuple[dict[str, dict], dict]:
     """{컷 id: Auto dict}, 그룹 진단 정보."""
@@ -212,7 +322,8 @@ def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference"
 
     # ---------------------------------------------------- 기준 컷 정하기
     pseudo = False
-    if mode != "reference" or ref_id not in by_id:
+    edge_mode = mode == "continuity"
+    if mode not in ("reference", "continuity") or ref_id not in by_id:
         pseudo = True
         if mode == "reference":
             info["ref_missing"] = True
@@ -239,6 +350,9 @@ def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference"
         for f, gid in zip(faces[s.id], gid_of[s.id]):
             if gid is not None:
                 obs[s.id][gid] = (np.log2(np.asarray(f["rgb"], np.float64)), float(f["quality"]))
+
+    if edge_mode:
+        obs = {sid: {} for sid in obs}            # 컷 경계 맞춤은 아래의 스킨 연쇄를 쓰지 않는다
 
     # ---------------------------------------------------- 스킨 연쇄 풀이
     g: dict[str, np.ndarray] = {ref_id: np.zeros(3)}
@@ -307,6 +421,17 @@ def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference"
         if q < 0.3 or spread[sid] > 0.6:
             conf = "low"
         r = Auto(exp=exp, wb=list(wb), exp_conf=conf, wb_conf=conf, method="skin", wb_method="skin")
+        # 신뢰도가 높지 않은 이유를 남긴다
+        if q < 0.3:
+            r.notes.append("face_weak")
+        elif q < 0.45:
+            r.notes.append("face_soft")
+        if spread[sid] > 0.6:
+            r.notes.append("people_disagree")
+        elif spread[sid] > 0.25:
+            r.notes.append("people_vary")
+        if hop[sid] > 2:
+            r.notes.append("far_link")
         if ref_no_face:
             r.exp_conf = _cap(r.exp_conf, "medium")
             r.wb_conf = "low"
@@ -356,6 +481,40 @@ def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference"
         if nxt:
             out.append(min(nxt, key=lambda o: o.order).id)
         return out
+
+    # ---------------------------------------------------- 컷 경계 맞춤
+    if edge_mode:
+        g_edge, link = solve_edges(usable, None if pseudo else ref_id, opts)
+        zero = g_edge[ref_id].copy()
+        for s in usable:
+            sid = s.id
+            if faces[sid]:
+                skin = np.asarray(_wmean([f["rgb"] for f in faces[sid]], [f["quality"] for f in faces[sid]]), np.float64)
+                anchor[sid] = skin
+            else:
+                skin = np.full(3, 0.18)
+            lk = link[sid]
+            if sid == ref_id:
+                res[sid].notes += [n for n in lk["notes"] if n.startswith("fade")]
+                continue
+            exp, wb = split_gain(g_edge[sid] - zero, skin)
+            r = Auto(exp=exp, wb=list(wb), method="edge_" + lk["kind"], wb_method="edge_" + lk["kind"], notes=list(lk["notes"]))
+            if lk["kind"] == "skin":
+                conf = "high" if (lk["q"] >= 0.45 and lk["resid"] <= 0.25) else "medium"
+                if lk["resid"] > opts.edge_huber:
+                    conf = "low"
+                r.exp_conf = r.wb_conf = conf
+                if float(np.max(np.abs(np.log2(wb)))) > opts.wb_limit:
+                    r.wb, r.wb_conf, r.wb_method = [1.0, 1.0, 1.0], "low", "none"
+                    r.notes.append("light_color")
+            elif lk["kind"] == "scene":
+                r.exp_conf = "medium" if lk["resid"] <= 0.3 else "low"
+                r.wb, r.wb_conf, r.wb_method = [1.0, 1.0, 1.0], "low", "none"      # 화면 분포만으로는 색을 건드리지 않는다
+            else:
+                r.exp, r.exp_conf = 0.0, "low"
+                r.wb, r.wb_conf, r.wb_method = [1.0, 1.0, 1.0], "low", "none"
+            res[sid] = r
+        info["solved"] = sum(1 for sid in by_id if res[sid].method in ("ref", "edge_skin"))
 
     # ---------------------------------------------------- 스킨으로 못 이은 컷
     pending = [s for s in usable if s.id not in res]
@@ -410,9 +569,14 @@ def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference"
     for s in usable:
         r, a = res[s.id], s.analysis
         kind = a["temporal"]["kind"]
+        fd = a.get("fade") or {}
+        for tag in ("in", "out"):
+            if fd.get(tag) and f"fade_{tag}" not in r.notes:
+                r.notes.append(f"fade_{tag}")
         if kind != "steady":
             r.notes.append(kind)
-            if kind in ("flicker", "strobe", "ramp") and s.id != ref_id:
+            # 컷 경계 맞춤은 컷의 처음과 끝을 직접 재므로 컷 안에서 밝기가 변해도 믿을 수 있다
+            if kind in ("flicker", "strobe", "ramp") and s.id != ref_id and not edge_mode:
                 r.exp_conf = _cap(r.exp_conf, "medium")
         sp = spaces.SPACES.get(a.get("space", ""))
         if sp is not None and sp.kind == "display" and s.id != ref_id:
@@ -478,7 +642,7 @@ def _match_black(usable, res, stats, anchor, ref_id, opts: MatchOptions, info: d
     if ref is not None and ref_id in by_id and solid(ref_id):
         target, source = gain(ref) * floor(ref_id), "ref"
     else:
-        cand = [sid for sid, r in res.items() if sid in by_id and r.method in ("ref", "median", "skin")
+        cand = [sid for sid, r in res.items() if sid in by_id and r.method in ("ref", "median", "skin", "edge_skin")
                 and r.exp_apply and solid(sid)]
         if len(cand) >= 2:
             target, source = _wmedian([gain(res[sid]) * floor(sid) for sid in cand], [1.0] * len(cand)), "consensus"
@@ -505,7 +669,7 @@ def _match_black(usable, res, stats, anchor, ref_id, opts: MatchOptions, info: d
             r.black_method, r.black_conf, r.black_apply = "ref", "high", True
             continue
         r.black_method = "floor"
-        linked = r.method in ("ref", "median", "skin")
+        linked = r.method in ("ref", "median", "skin", "edge_skin")
         conf = "low"
         if solid(s.id) and linked and r.exp_conf != "low":
             conf = "high" if (source == "ref" and r.exp_conf == "high") else "medium"
@@ -633,7 +797,7 @@ def _match_sat(usable, res, stats, faces, gid_of, anchor, ref_id, opts: MatchOpt
                     r.sat_method, r.sat_conf, r.sat_apply = "ref", "high", True
             cams.append(dict(id=label, n=len(members), sat=1.0, ref=True, conf="high"))
             continue
-        vals = [est[sid] for sid in members if sid in est and res[sid].method == "skin" and res[sid].exp_conf != "low"]
+        vals = [est[sid] for sid in members if sid in est and res[sid].method in ("skin", "edge_skin") and res[sid].exp_conf != "low"]
         m, conf = 0.0, "low"
         if vals:
             m = float(np.median(vals))

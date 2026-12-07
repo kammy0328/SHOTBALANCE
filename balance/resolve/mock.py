@@ -44,6 +44,12 @@ class MockGraph:
     def GetNumNodes(self):
         return len(self.labels)
 
+    def SetNodeEnabled(self, i, on):
+        if not 1 <= i <= len(self.labels):
+            return False
+        self.__dict__.setdefault("enabled", {})[i] = bool(on)
+        return True
+
     def GetNodeLabel(self, i):
         return self.labels[i - 1] if 1 <= i <= len(self.labels) else ""
 
@@ -118,6 +124,10 @@ class MockTimelineItem:
     def GetColorGroup(self):
         return self.group
 
+    def AssignToColorGroup(self, group):
+        self.group = group
+        return True
+
     def GetNodeGraph(self, *args):
         if args and args[0] == 0:
             return False                 # 실제 API 도 0 을 주면 False 를 돌려준다
@@ -174,6 +184,14 @@ class MockProject:
         self.timelines = [timeline, *others]
         self.lut_root = lut_root
         MockGraph.known_luts = set() if lut_root is not None else None
+
+    def GetColorGroupsList(self):
+        return list(self.__dict__.setdefault("color_groups", []))
+
+    def AddColorGroup(self, name):
+        g = MockColorGroup(name)
+        self.__dict__.setdefault("color_groups", []).append(g)
+        return g
 
     def RefreshLUTList(self):
         if self.lut_root is not None:
@@ -266,11 +284,11 @@ def demo_resolve(lut_root=None) -> MockResolve:
     for n, k in enumerate(EDIT_ORDER):
         shot, gname, _isref, dur = DEMO[k]
         grp = groups.setdefault(gname, MockColorGroup(gname)) if gname else None
-        labels = ["EXPOSURE", "MATCH", "LOOK"]
+        labels = ["NR", "EXPOSURE", "MATCH", "LOOK", "Grain"]
         if shot.name == "A007C006_241105_R1AB":
-            labels = ["MATCH", "LOOK"]
+            labels = ["MATCH", "LOOK", "Grain"]
         elif shot.name == "C001C002_241104_A35X":
-            labels = ["EXPOSURE", "LOOK"]
+            labels = ["NR", "EXPOSURE", "LOOK"]
         items.append(MockTimelineItem(f"ti-{n + 1:03d}", shot, pos, dur, 10, grp, labels))
         pos += dur
     tl = MockTimeline("MV_Edit_v07_color", items)

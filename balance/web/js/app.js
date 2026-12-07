@@ -230,13 +230,26 @@ function makeCard(c) {
   const el = h("article", "cut");
   el.dataset.id = c.id;
   el.draggable = true;
-  el.innerHTML = `<div class="frame"><canvas width="320" height="180"></canvas><div class="scan"></div><div class="hatch"></div>
+  el.innerHTML = `<div class="frame"><canvas width="320" height="180"></canvas><div class="scan"></div><div class="hatch"></div><i class="playhead"></i>
     <span class="ref-tag">기준</span><div class="tags"></div></div>
     <div class="cap"><span class="cap-no"></span><span class="cap-name"></span><span class="cap-val"></span></div>
     <div class="mini"><i></i></div>`;
   const card = { el, canvas: $("canvas", el), tags: $(".tags", el), no: $(".cap-no", el), name: $(".cap-name", el),
                  val: $(".cap-val", el), needle: $(".mini i", el), prev: {}, ready: false, tagSig: "" };
   thumbs.attach(c.id, card.canvas, () => { el.classList.add("has-thumb"); card.ready = true; });
+  // 훑어보기: 썸네일 위에서 마우스를 좌우로 움직이면 컷 안의 프레임이 따라 바뀐다
+  const frame = $(".frame", el), head = $(".playhead", el);
+  frame.addEventListener("mousemove", (e) => {
+    const cut = ui.st && ui.st.cuts.find((x) => x.id === el.dataset.id);
+    if (!cut || !cut.strip || cut.strip.at.length < 2 || ui.dragging) return;
+    const r = frame.getBoundingClientRect(), x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    let k = 0;
+    cut.strip.at.forEach((a, i) => { if (Math.abs(a - x) < Math.abs(cut.strip.at[k] - x)) k = i; });
+    thumbs.scrub(cut.id, cut.strip.url, cut.strip.at.length, k);
+    head.style.left = (x * 100).toFixed(2) + "%";
+    el.classList.add("is-scrub");
+  });
+  frame.addEventListener("mouseleave", () => { if (el.classList.contains("is-scrub")) { el.classList.remove("is-scrub"); thumbs.endScrub(el.dataset.id); } });
   return card;
 }
 
@@ -292,6 +305,7 @@ function renderGrid() {
     const tags = [];
     if (c.locked) tags.push(["i-lock", "", "잠금"]);
     if (c.kind && F.KIND_ICON[c.kind]) tags.push([F.KIND_ICON[c.kind], "", F.KIND_LABEL[c.kind]]);
+    if (c.fade && (c.fade.in || c.fade.out)) tags.push(["i-ramp", "", c.fade.in && c.fade.out ? "페이드 인 · 아웃" : c.fade.in ? "페이드 인" : "페이드 아웃"]);
     if (c.space_warn) tags.push(["i-warn", "t-warn", "입력 색공간 확인"]);
     if (c.stale) tags.push(["i-refresh", "t-warn", "다시 분석 필요"]);
     if (sugg) tags.push(["i-ring", "t-warn", "신뢰도가 낮아 적용하지 않은 제안값"]);
@@ -723,6 +737,10 @@ function renderMeter() {
   } else {
     const gn = $("#g-name");
     if (document.activeElement !== gn) gn.value = g.name;
+    $$("#seg-method button").forEach((b) => b.classList.toggle("is-on", b.dataset.v === (g.method || "level")));
+    $("#g-method-note").textContent = g.method === "edge"
+      ? "컷이 바뀌는 순간의 조명은 같다고 보고, 앞 컷의 끝과 뒤 컷의 처음에서 같은 인물의 스킨을 잇습니다. 컷 안에서 조명이 변해도 됩니다."
+      : "";
     $$("#seg-mode button").forEach((b) => b.classList.toggle("is-on", b.dataset.v === (g.ref ? "reference" : g.mode === "median" ? "median" : "reference")));
     const ref = g.ref ? st.cuts.find((c) => c.key === g.ref) : null;
     const lines = [];
@@ -1157,6 +1175,10 @@ function wire() {
   const rename = () => { const g = activeGroup(); if (g && gn.value.trim() && gn.value.trim() !== g.name) act("group/update", { id: g.id, name: gn.value.trim() }); };
   gn.addEventListener("change", rename);
   gn.addEventListener("keydown", (e) => { if (e.key === "Enter") gn.blur(); });
+  $("#seg-method").addEventListener("click", (e) => {
+    const b = e.target.closest("button"), g = activeGroup(); if (!b || !g) return;
+    act("group/update", { id: g.id, method: b.dataset.v });
+  });
   $("#seg-mode").addEventListener("click", (e) => {
     const b = e.target.closest("button"), g = activeGroup(); if (!b || !g) return;
     if (b.dataset.v === "median") act("group/update", { id: g.id, mode: "median", ref: null });

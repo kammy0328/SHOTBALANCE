@@ -11,13 +11,17 @@ from ..color.gamuts import EXPOSURE_W, weighted
 from .faces import FaceEngine, same_threshold, similarity
 
 #: 측정 방식이 바뀌면 올린다. 캐시된 분석 결과가 무효가 된다.
-ANALYSIS_VERSION = 6
+ANALYSIS_VERSION = 7
 
 STAT_SIDE = 480        # 통계용 프레임 긴 변
 FACE_SIDE = 1280       # 얼굴·스킨 측정용 프레임 긴 변
 FULL_SIDE = 4096       # 인물 구분용 얼굴을 잘라 올 프레임 긴 변 (UHD 는 원본 그대로)
 MAX_REP = 3            # 스킨을 재는 대표 프레임 수
 MAX_FACES = 8          # 프레임당 다루는 얼굴 수
+FADE_DROP = 2.0        # 컷의 처음/끝이 본문보다 이만큼(스톱) 어두우면 페이드로 본다
+FADE_BACK = 0.75       # 페이드가 끝났다고 보는 지점 (본문 대비 스톱)
+STRIP_FRAMES = 12      # 훑어보기용 필름스트립 프레임 수
+STRIP_W = 192
 
 
 class Cancelled(Exception):
@@ -187,6 +191,8 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
 
         # 1) 신호 통계 → 입력 색공간 추정 → 사용할 색공간 결정
         sigs = [measure.signal_stats(codes[i]) for i in order]
+        nz = [v for v in (measure.noise_level(codes[a], codes[b]) for a, b in zip(order, order[1:]) if b - a == 1) if v is not None]
+        noise = float(np.median(nz)) if nz else None
         sig = encoding.merge_signal(sigs)
         g = encoding.guess(sig, src.info, name)
         space = resolve_space(g)
@@ -204,6 +210,42 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
         for a, b in zip(order, order[1:]):
             if b - a <= 3:
                 light.append(light[-1] + measure.robust_step(weighted(lins[a], EXPOSURE_W), weighted(lins[b], EXPOSURE_W)))
+        # 페이드 인/아웃: 컷의 처음이나 끝이 본문보다 훨씬 어두우면 그 구간은 측정에서 뺀다
+        last = max(src_in, src_out - 1)
+        edge_code: dict[int, np.ndarray] = {}
+        for idx in (src_in, last):
+            check()
+            if idx in codes:
+                edge_code[idx] = codes[idx]
+            elif idx == last and fast and idx != src_in:
+                edge_code[idx] = src.read_fast(idx, src_in, STAT_SIDE)[1]      # 롱GOP 는 끝에 가장 가까운 키프레임
+            else:
+                edge_code[idx] = src.read(idx, STAT_SIDE)
+            if idx not in stats:
+                lins[idx] = spaces.to_dwg_linear(edge_code[idx], space)
+                stats[idx] = measure.frame_stats(lins[idx], edge_code[idx])
+        body = float(np.median([stats[i]["level"] for i in sparse]))
+        seq = sorted(stats)
+        fade = {"in": 0, "out": 0}
+        head_i, tail_i = src_in, last
+        if stats[src_in]["level"] < body - FADE_DROP:
+            head_i = next((i for i in seq if stats[i]["level"] >= body - FADE_BACK), seq[-1])
+            fade["in"] = int(head_i - src_in)
+        if stats[last]["level"] < body - FADE_DROP:
+            tail_i = next((i for i in reversed(seq) if stats[i]["level"] >= body - FADE_BACK), seq[0])
+            fade["out"] = int(last - tail_i)
+        if tail_i < head_i:
+            head_i = tail_i = seq[len(seq) // 2]
+        if fade["in"] or fade["out"]:
+            keep = [i for i in sparse if head_i <= i <= tail_i]
+            if keep:
+                sparse = keep
+                burst = [i for i in burst if head_i <= i <= tail_i]
+                kept = [i for i in order if head_i <= i <= tail_i]
+                light = [0.0]
+                for a, b in zip(kept, kept[1:]):
+                    if b - a <= 3:
+                        light.append(light[-1] + measure.robust_step(weighted(lins[a], EXPOSURE_W), weighted(lins[b], EXPOSURE_W)))
         tmp = temporal.classify(sparse, [stats[i]["level"] for i in sparse],
                                 burst, [stats[i]["level"] for i in burst], burst_light=light)
         rep = temporal.pick_spread(tmp["rep_frames"], MAX_REP)
@@ -217,17 +259,20 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
 
         # 3-1) 컷의 첫 프레임과 끝 프레임 (경계 리뷰용). 찍힌 그대로 둔다: 대표 레벨로 옮기지 않는다
         edges = {}
-        for tag, idx in (("h", src_in), ("t", max(src_in, src_out - 1))):
-            check()
-            if idx in codes:
-                code_e = codes[idx]
-            elif tag == "t" and fast:
-                _, code_e = src.read_fast(idx, src_in, STAT_SIDE)      # 롱GOP 는 끝에 가장 가까운 키프레임
-            else:
-                code_e = src.read(idx, STAT_SIDE)
-            lin_e = spaces.to_dwg_linear(code_e, space)
-            thumbs[tag] = preview.thumb_jpeg(lin_e)
-            edges[tag] = round(float(measure.frame_stats(lin_e, code_e)["level"] - tmp["rep"]), 3)
+        for tag, idx in (("h", src_in), ("t", last)):
+            thumbs[tag] = preview.thumb_jpeg(lins[idx])
+            edges[tag] = round(float(stats[idx]["level"] - tmp["rep"]), 3)
+
+        # 3-2) 훑어보기용 필름스트립: 읽어 둔 프레임을 시간순으로 고르게 (찍힌 그대로)
+        strip_idx = temporal.pick_spread(sorted(lins), STRIP_FRAMES)
+        if len(strip_idx) >= 3:
+            hh = max(2, int(round(lins[strip_idx[0]].shape[0] * STRIP_W / lins[strip_idx[0]].shape[1])))
+            import cv2
+            tiles = [cv2.resize(lins[i], (STRIP_W, hh), interpolation=cv2.INTER_AREA) for i in strip_idx]
+            thumbs["s"] = preview.thumb_jpeg(np.hstack(tiles), width=STRIP_W * len(tiles))
+        strip = [round((i - src_in) / max(1, last - src_in), 4) for i in strip_idx] if len(strip_idx) >= 3 else []
+        head_stats = measure.merge_stats([stats[head_i]], [0.0])
+        tail_stats = measure.merge_stats([stats[tail_i]], [0.0])
         del codes
 
         # 4) 얼굴 · 스킨
@@ -235,18 +280,20 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
         floors: list[tuple[list, float]] = []
         bgs: list[tuple[list, float]] = []
         detector = "none"
-        for i in rep:
+        def observe(i: int, gain: float, into: list, scene: bool) -> None:
+            """프레임 i 의 얼굴 · 스킨을 재서 into 에 더한다. gain: 대표 레벨로 옮기는 배율 (경계 프레임은 1)."""
+            nonlocal detector
             check()
             code_hi = src.read(i, FACE_SIDE)
             lin_hi = spaces.to_dwg_linear(code_hi, space)
             clipped, _ = measure.clip_mask(code_hi)
             h, w = lin_hi.shape[:2]
-            # 블랙 플로어는 해상도가 높을수록 작은 그늘까지 잡힌다 (와이드 샷에서 덜 뜬다)
             rows, cols = measure.content_slice(code_hi)
-            fl, sp = measure.floor_stats(lin_hi[rows, cols])
-            floors.append(([v * float(2.0 ** offs[i]) for v in fl], sp * float(2.0 ** offs[i])))
+            if scene:
+                # 블랙 플로어는 해상도가 높을수록 작은 그늘까지 잡힌다 (와이드 샷에서 덜 뜬다)
+                fl, sp = measure.floor_stats(lin_hi[rows, cols])
+                floors.append(([v * gain for v in fl], sp * gain))
             hints = src.face_hints(i, (h, w))
-            gain = np.float32(2.0 ** offs[i])
             boxes: list = []
             if hints is not None:
                 detector = "hint"
@@ -256,10 +303,10 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                     sk = measure.sample_skin(lin_hi, f["lm"], clipped, f.get("score", 0.99))
                     if sk is None:
                         continue
-                    obs.append(dict(_crop=_face_jpeg(view, f["box"]), rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
-                                    rgb_face=[v * float(gain) for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
-                                    clip=sk["clip"], ident=f.get("ident"), emb=None, size=sk["iod"] / w,
-                                    box=[f["box"][0] / w, f["box"][1] / h, f["box"][2] / w, f["box"][3] / h]))
+                    into.append(dict(_crop=_face_jpeg(view, f["box"]), rgb=[v * gain for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
+                                     rgb_face=[v * gain for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
+                                     clip=sk["clip"], ident=f.get("ident"), emb=None, size=sk["iod"] / w,
+                                     box=[f["box"][0] / w, f["box"][1] / h, f["box"][2] / w, f["box"][3] / h]))
             elif engine is not None and engine.available:
                 detector = "yunet"
                 bgr = preview.detector_image(lin_hi)
@@ -275,14 +322,29 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                     if code_full is None:
                         code_full = src.read(i, FULL_SIDE) if max(src.info.width, src.info.height) > FACE_SIDE else code_hi
                     emb = _embed_face(engine, code_full, space, d, code_full.shape[1] / w)
-                    obs.append(dict(_crop=_face_jpeg(bgr, d["box"]), rgb=[v * float(gain) for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
-                                    rgb_face=[v * float(gain) for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
-                                    clip=sk["clip"], ident=None, emb=emb, enorm=d.get("enorm"), size=sk["iod"] / w,
-                                    box=[d["box"][0] / w, d["box"][1] / h, d["box"][2] / w, d["box"][3] / h]))
-            bg = measure.background_chroma(lin_hi[rows, cols], clipped[rows, cols],
-                                           [(b[0] - cols.start, b[1] - rows.start, b[2], b[3]) for b in boxes])
-            if bg is not None:
-                bgs.append(bg)
+                    into.append(dict(_crop=_face_jpeg(bgr, d["box"]), rgb=[v * gain for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
+                                     rgb_face=[v * gain for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
+                                     clip=sk["clip"], ident=None, emb=emb, enorm=d.get("enorm"), size=sk["iod"] / w,
+                                     box=[d["box"][0] / w, d["box"][1] / h, d["box"][2] / w, d["box"][3] / h]))
+            if scene:
+                bg = measure.background_chroma(lin_hi[rows, cols], clipped[rows, cols],
+                                               [(b[0] - cols.start, b[1] - rows.start, b[2], b[3]) for b in boxes])
+                if bg is not None:
+                    bgs.append(bg)
+
+        for i in rep:
+            observe(i, float(2.0 ** offs[i]), obs, True)
+
+        # 4-1) 컷의 처음과 끝 (페이드가 있으면 페이드 바깥). 찍힌 그대로 잰다: 앞뒤 컷과 이어지는지를 보는 데 쓴다
+        def edge(i: int, st: dict) -> dict:
+            got: list[dict] = []
+            observe(i, 1.0, got, False)
+            fs = _cluster(got)
+            for f in fs:
+                f.pop("_crop", None)
+            return dict(frame=int(i - src_in), stats=st, faces=fs)
+
+        head, tail = edge(head_i, head_stats), edge(tail_i, tail_stats)
         faces = _cluster(obs)
         for n, f in enumerate(faces):
             crop = f.pop("_crop", None)
@@ -291,6 +353,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
         if bgs:
             merged["chroma_bg"] = [float(np.median([b[0][c] for b in bgs])) for c in range(2)]
             merged["bg_frac"] = float(np.median([b[1] for b in bgs]))
+        merged["noise"] = None if noise is None else round(noise, 6)
         if floors:
             merged["black"] = [float(np.median([f[0][c] for f in floors])) for c in range(3)]
             merged["black_spread"] = float(np.median([f[1] for f in floors]))
@@ -300,6 +363,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             version=ANALYSIS_VERSION, space=space, guess=g, signal=sig,
             temporal=dict(kind=tmp["kind"], spread=tmp["spread"], rep=round(tmp["rep"], 4)),
             stats=merged, faces=faces, detector=detector, frames=len(order), edges=edges,
+            head=head, tail=tail, fade=fade, strip=strip,
             recognizer=(engine.recognizer if engine is not None and detector == "yunet" else None),
             source=dict(codec=info.codec, pix_fmt=info.pix_fmt, bits=info.bits, width=info.width,
                         height=info.height, fps=round(info.fps, 3), range=info.range_flag,

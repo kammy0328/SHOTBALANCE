@@ -77,10 +77,12 @@ DEFAULT_SETTINGS = {
     "node_label": "EXPOSURE",          # 값을 써 넣을 노드의 라벨
     "apply_mode": "linear_gain",       # linear_gain: 노드 Gamma=Linear + Gain / di_offset: DI 에서 Offset
     "auto_apply": True,                # 값이 바뀌면 바로 Resolve 에 쓴다
-    "apply_low": False,                # 신뢰도 낮은 자동값도 적용
+    "apply_low": True,                 # 신뢰도 낮은 자동값도 적용
     "wb_enabled": True,                # WB 매칭 사용
     "black_enabled": True,             # 블랙/헤이즈 매칭 사용 (Linear Gain 방식에서만)
     "sat_enabled": True,               # 채도 매칭 사용 (MATCH 노드의 LUT)
+    "nr_label": "NR",                  # 노이즈 리덕션 노드의 라벨 (일괄 켜기/끄기)
+    "grain_label": "GRAIN",            # 그레인 노드의 라벨
     "match_label": "MATCH",            # 채도 LUT 를 넣을 노드의 라벨
     "density": 0.75,                   # 채도를 바꿀 때 진한 색의 밝기: 0 밝아짐(일반 채도), 0.75 유지, 1.25 · 2 진해짐
     "default_log": "slog3_sgamut3cine",
