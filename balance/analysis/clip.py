@@ -136,7 +136,6 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             if src_in <= j < src_out and j not in codes:
                 codes[j] = code
                 sparse.append(j)
-        burst_run = sorted(i for i in burst if i in codes)       # 연속 구간 전체 (조명 변화 판정용)
         burst = [i for i in burst if i not in sparse]
         if not sparse:                                         # 아주 짧은 컷
             sparse, burst = burst[:1], burst[1:]
@@ -155,9 +154,11 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             lin = spaces.to_dwg_linear(codes[i], space)
             stats[i] = measure.frame_stats(lin, codes[i])
             lins[i] = lin
+        # 조명 변화: 가까운 프레임 쌍(3프레임 이내)마다 움직임을 걸러 낸 변화량을 구해 이어 붙인다.
+        # 짧은 컷은 연속 구간이 따로 없으므로 읽은 프레임 전체에서 가까운 쌍을 찾는다
         light = [0.0]
-        for a, b in zip(burst_run, burst_run[1:]):
-            if b == a + 1:
+        for a, b in zip(order, order[1:]):
+            if b - a <= 3:
                 light.append(light[-1] + measure.robust_step(weighted(lins[a], EXPOSURE_W), weighted(lins[b], EXPOSURE_W)))
         tmp = temporal.classify(sparse, [stats[i]["level"] for i in sparse],
                                 burst, [stats[i]["level"] for i in burst], burst_light=light)
