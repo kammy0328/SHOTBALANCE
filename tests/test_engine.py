@@ -35,6 +35,8 @@ def eng(tmp_path_factory):
     e.events = events
     e.connect(demo=True)
     wait(lambda: e.conn["status"] == "demo")
+    assert e.state()["settings"]["apply_low"] is True          # 기본값: 신뢰도가 낮아도 적용
+    e.set_settings(apply_low=False)                            # 아래 테스트는 '제안으로만 두는' 동작을 확인한다
     yield e
     e.shutdown()
 
@@ -158,7 +160,8 @@ def test_black_haze_matching(eng):
 
 
 def lut_of(eng, cut_id):
-    return eng.session._items[cut_id].graph.luts.get(2, "")       # 데모 노드 구성: EXPOSURE, MATCH, LOOK
+    g = eng.session._items[cut_id].graph                          # 데모 노드 구성: NR, EXPOSURE, MATCH, LOOK, Grain
+    return g.luts.get(g.labels.index("MATCH") + 1, "") if "MATCH" in g.labels else ""
 
 
 def test_saturation_lut(eng):
@@ -325,6 +328,21 @@ def test_input_space_override_marks_stale_then_recovers(eng):
     assert "display_source" in c["auto"]["notes"] and c["total"]["use_exp"]
 
 
+def test_rcm_project_input_space_when_clip_has_none(eng):
+    """RCM 에서 클립에 입력 색공간이 따로 없으면(빈 값 · 프로젝트 따름) 프로젝트의 입력 색공간을 쓴다."""
+    cut = dict(eng.by_key[by_name(eng.state(), "A001C007")["key"]][0])
+    old = dict(eng.conn)
+    try:
+        eng.conn.update(rcm=True, input_space="ARRI LogC4")
+        for raw in (None, "", "Project", "Same as Project"):
+            assert eng._space_for({**cut, "resolve_space": raw}) == ("logc4_awg4", "resolve"), raw
+        assert eng._space_for({**cut, "resolve_space": "S-Log3 S-Gamut3.Cine"})[0] == "slog3_sgamut3cine"   # 클립 지정이 우선
+        eng.conn.update(rcm=False)
+        assert eng._space_for({**cut, "resolve_space": None})[1] != "resolve"       # 색 관리가 아니면 프로젝트 값을 쓰지 않는다
+    finally:
+        eng.conn.clear(); eng.conn.update(old)
+
+
 def test_settings_di_offset_and_auto_apply_off(eng):
     cut = by_name(eng.state(), "A001C007")
     eng.set_settings(apply_mode="di_offset")
@@ -351,14 +369,14 @@ def test_settings_di_offset_and_auto_apply_off(eng):
 def test_write_finds_the_node_by_label_every_time(eng):
     cut = by_name(eng.state(), "B002C004")
     item = eng.session._items[cut["id"]]
-    # 스캔 이후 사용자가 노드를 앞에 하나 추가했다: EXPOSURE 는 이제 2번 노드
+    # 스캔 이후 사용자가 노드를 앞에 하나 추가했다: EXPOSURE 는 이제 3번 노드 (NR 다음)
     item.graph.labels.insert(0, "CST IN")
     eng.intent("cut", keys=[cut["key"]], exp=1.0)
     settle(eng)
-    assert item.cdl["NodeIndex"] == "2"
+    assert item.cdl["NodeIndex"] == "3"
     # 라벨이 사라지면 아무 노드에도 쓰지 않고 실패로 표시한다
     n = len(item.calls)
-    item.graph.labels[1] = "renamed"
+    item.graph.labels[item.graph.labels.index("EXPOSURE")] = "renamed"
     eng.intent("cut", keys=[cut["key"]], exp=-1.0)
     settle(eng)
     assert len(item.calls) == n
@@ -514,3 +532,34 @@ def test_node_check(eng):
             assert np.allclose(slope_of(eng, c["id"]), before)        # 원래 값으로 돌아왔다
     finally:
         MockProject.node_dead, MockProject.node_linear, MockProject.lum_mix = False, True, 0.0
+
+
+def test_nodes_and_group_export(eng):
+    """NR · Grain 노드를 라벨로 찾아 한꺼번에 켜고 끈다. 그룹은 Resolve 컬러 그룹으로 내보낸다."""
+    items = eng.session._items
+    with_nr = [i for i in items.values() if "NR" in i.graph.labels]
+    assert with_nr and len(with_nr) < len(items)
+    eng.set_nodes("nr", False)
+    wait(lambda: all(i.graph.__dict__.get("enabled", {}).get(i.graph.labels.index("NR") + 1) is False for i in with_nr), 20)
+    eng.set_nodes("grain", True)       # 설정의 라벨은 GRAIN, 노드 라벨은 Grain: 대소문자를 가리지 않는다
+    with_gr = [i for i in items.values() if "Grain" in i.graph.labels]
+    wait(lambda: all(i.graph.__dict__.get("enabled", {}).get(i.graph.labels.index("Grain") + 1) is True for i in with_gr), 20)
+    s = eng.state()
+    assert any(c["has_nr"] for c in s["cuts"]) and not all(c["has_nr"] for c in s["cuts"])
+    assert any(c["noise"] is not None for c in s["cuts"])
+    # 노이즈 기준으로: 기준보다 큰 컷만 켠다
+    vals = sorted(c["noise"] for c in s["cuts"] if c["noise"] is not None and c["has_nr"])
+    thr = vals[len(vals) // 2]
+    eng.auto_nr(thr)
+    def state_of(c):
+        g = items[c["id"]].graph
+        return g.__dict__.get("enabled", {}).get(g.labels.index("NR") + 1)
+    cs = [c for c in s["cuts"] if c["noise"] is not None and c["id"] in items and "NR" in items[c["id"]].graph.labels]
+    assert len(cs) >= 4
+    wait(lambda: all(state_of(c) is (c["noise"] >= thr) for c in cs), 20)
+    eng.export_groups()
+    proj = eng.session._project()
+    wait(lambda: len(proj.GetColorGroupsList()) >= len(s["groups"]), 20)
+    g0 = s["groups"][0]
+    members = [c for c in s["cuts"] if c["group"] == g0["id"]]
+    assert all(items[c["id"]].GetColorGroup().GetName() == g0["name"] for c in members)

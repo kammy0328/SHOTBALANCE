@@ -283,6 +283,7 @@ export class DemoApi {
         this.remember();
         if (b.name) g.name = String(b.name).slice(0, 40);
         if (b.mode) g.mode = b.mode;
+        if (b.method) { g.method = b.method; if (b.method === "edge") this.toast("미리보기에서는 맞추는 방식을 바꿔도 값이 달라지지 않습니다"); }
         if (b.strength != null) g.strength = Math.max(0, Math.min(1, Number(b.strength)));
         if ("ref" in b) { g.ref = b.ref; if (b.ref) g.mode = "reference"; }
         this.rematch(g.id);
@@ -329,6 +330,8 @@ export class DemoApi {
         break;
       }
       case "models": if (b.hq) this.toast("미리보기에서는 모델을 내려받지 않습니다"); break;
+      case "nodes": case "nodes/auto": case "group/export": this.toast("미리보기에서는 Resolve 가 없어 노드와 그룹을 바꾸지 않습니다"); break;
+      case "analyze/all": this.toast("미리보기에서는 분석하지 않습니다"); break;
       case "check": this.toast("미리보기에서는 Resolve 가 없어 노드를 점검하지 않습니다"); break;
       case "rescan": case "goto": break;
       default: return { ok: false, error: "unknown action" };

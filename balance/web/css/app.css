@@ -383,6 +383,11 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 .notes li.is-warn svg { color: var(--warn); }
 .m-group .tiny-btn { margin-top: 12px; }
 .rail-foot { display: grid; gap: 6px; }
+.pop-row .pair { display: flex; gap: 6px; flex: none; }
+.pop-row .pair .btn { height: 26px; padding: 0 9px; font-size: 11.5px; }
+.pop-row small input[type="text"] { height: 20px; padding: 0 5px; font-size: 11.5px; }
+.cut .playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255, 255, 255, .85); pointer-events: none; opacity: 0; mix-blend-mode: difference; }
+.cut.is-scrub .playhead { opacity: 1; }
 .ghost-btn.has-news { border-style: solid; border-color: var(--k6); color: var(--k8); }
 .strength { display: grid; grid-template-columns: minmax(0, 1fr) 40px; gap: 8px; align-items: center; }
 .strength input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 18px; background: transparent; cursor: pointer; }

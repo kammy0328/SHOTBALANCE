@@ -26,3 +26,13 @@ exe = EXE(
     icon=os.path.join(ROOT, "packaging", "balance.ico") if sys.platform == "win32" else None,
     upx=False,
 )
+if sys.platform == "darwin":
+    # macOS: 더블클릭으로 여는 .app 번들. 서명하지 않은 앱이라 처음 한 번은 우클릭 → 열기로 실행한다
+    app = BUNDLE(
+        exe,
+        name="ShotBalance.app",
+        icon=None,
+        bundle_identifier="com.kammy0328.shotbalance",
+        info_plist={"CFBundleShortVersionString": "0.4.0", "NSHighResolutionCapable": True,
+                    "LSMinimumSystemVersion": "12.0"},
+    )
