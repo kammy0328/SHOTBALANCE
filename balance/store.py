@@ -33,7 +33,7 @@ def split_key(key: str) -> tuple[str, int, int]:
 def new_cut() -> dict:
     return {"group": None, "intent": new_intent(), "auto": None,
             "locked": False, "frozen": None, "excluded": False, "use_exp": None, "use_wb": None, "use_black": None,
-            "use_sat": None, "space": None}
+            "use_sat": None, "space": None, "people": {}}
 
 
 def new_intent() -> dict:

@@ -15,7 +15,7 @@ def analyses():
     for k, (shot, grp, isref, dur) in enumerate(DEMO):
         a, thumb = analyze_clip(lambda s=shot: SyntheticSource(s), 10, 10 + dur,
                                 lambda g, s=shot: s.tagged or s.space, None, name=shot.name)
-        assert set(thumb) == {"", "h", "t"} and all(v[:2] == b"\xff\xd8" for v in thumb.values())
+        assert {"", "h", "t"} <= set(thumb) and {k for k in thumb if k.startswith("f")} == {f"f{n}" for n in range(len(a["faces"]))} and all(v[:2] == b"\xff\xd8" for v in thumb.values())
         assert set(a["edges"]) == {"h", "t"}
         out[k] = a
     return out
@@ -180,3 +180,20 @@ def test_sample_plan_short_and_long():
     s, b = temporal.sample_plan(0, 240)
     assert len(s) == 9 and len(b) >= 8 and min(s) >= 12 and max(s) <= 227
     assert temporal.sample_plan(5, 6) == ([5], [])
+
+
+def test_duplicate_detections_collapse():
+    """같은 프레임에서 한 얼굴이 두 번 잡히면 하나로 줄인다. 떨어져 있는 다른 사람은 그대로 둔다."""
+    from balance.analysis.clip import _cluster
+    rng = np.random.default_rng(3)
+    e1, e2 = (v / np.linalg.norm(v) for v in rng.normal(size=(2, 512)))
+    near = e1 + 0.5 * rng.normal(size=512) / np.sqrt(512)
+    near /= np.linalg.norm(near)
+    base = dict(rgb=[0.2, 0.15, 0.12], rgb_face=None, n=500, clip=0.0, ident=None, size=0.1)
+    obs = [dict(base, quality=0.9, frame=0, emb=e1.tolist(), box=[0.2, 0.1, 0.5, 0.8]),
+           dict(base, quality=0.6, frame=0, emb=near.tolist(), box=[0.35, 0.4, 0.2, 0.3]),      # 큰 얼굴 안의 작은 상자
+           dict(base, quality=0.5, frame=0, emb=near.tolist(), box=[0.75, 0.1, 0.2, 0.3]),      # 겹치지 않지만 같은 얼굴
+           dict(base, quality=0.8, frame=0, emb=e2.tolist(), box=[0.0, 0.1, 0.15, 0.3]),        # 다른 사람
+           dict(base, quality=0.7, frame=1, emb=e1.tolist(), box=[0.25, 0.1, 0.5, 0.8])]
+    faces = _cluster(obs)
+    assert len(faces) == 2 and sorted(f["count"] for f in faces) == [1, 2]

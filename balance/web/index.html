@@ -49,6 +49,7 @@
     <div class="rail-list" id="rail-list"></div>
     <div class="rail-foot">
       <button class="ghost-btn" id="btn-new-group" disabled><svg><use href="#i-plus"/></svg><span>선택한 컷으로 그룹 만들기</span></button>
+      <button class="ghost-btn" id="btn-suggest" title="그룹에 들지 않은 컷에서 같은 장소 · 같은 조명으로 보이는 컷을 찾아 보여 줍니다. 묶을지는 직접 정합니다"><svg><use href="#i-layers"/></svg><span id="suggest-label">같은 세팅 찾기</span></button>
     </div>
   </nav>
 
@@ -203,7 +204,21 @@
             <button data-v="median">그룹 중앙값</button>
           </div>
         </div>
+        <div class="field">
+          <span class="field-name">맞춤 강도</span>
+          <div class="strength"><input type="range" id="g-strength" min="0" max="100" step="5" aria-label="맞춤 강도"><output id="g-strength-out"></output></div>
+        </div>
+        <div class="field-note" id="g-strength-note" style="margin-left:0"></div>
         <div class="field-note" id="g-note"></div>
+        <div class="people" id="g-people" hidden>
+          <div class="people-head"><span>인물</span><span class="people-hint" id="people-hint"></span></div>
+          <div class="people-list" id="people-list"></div>
+          <div class="people-actions">
+            <button class="btn" id="people-merge" disabled>한 사람으로 합치기</button>
+            <button class="btn" id="people-split" disabled>다른 사람으로 떼어 내기</button>
+            <button class="tiny-btn" id="people-reset">고친 것 되돌리기</button>
+          </div>
+        </div>
         <button class="tiny-btn danger" id="btn-del-group">그룹 풀기</button>
       </section>
     </div>

@@ -17,7 +17,7 @@ import numpy as np
 
 from ..color import spaces
 from ..color.gamuts import EXPOSURE_W
-from .faces import LINK_ID, LINK_MARGIN, similarity
+from .faces import LINK_MARGIN, link_threshold, similarity
 from .measure import ANCHOR_KEYS
 
 W64 = EXPOSURE_W.astype(np.float64)
@@ -75,6 +75,7 @@ class Auto:
     sat_method: str = "none"           # ref(기준 카메라) | camera | none
     sat_apply: bool = False
     cam: str = ""                      # 카메라 묶음 (A, B, …)
+    people: list = field(default_factory=list)   # [[얼굴 번호, 인물 번호], …] 이 컷의 얼굴이 그룹의 누구인지
 
     def asdict(self) -> dict:
         return dict(exp=round(float(self.exp), 4), wb=[round(float(v), 5) for v in self.wb],
@@ -84,7 +85,8 @@ class Auto:
                     black_o=[round(float(v), 6) for v in self.black_o], black_conf=self.black_conf,
                     black_method=self.black_method, black_apply=bool(self.black_apply),
                     sat=round(float(self.sat), 4), sat_k=[round(float(v), 5) for v in self.sat_k],
-                    sat_conf=self.sat_conf, sat_method=self.sat_method, sat_apply=bool(self.sat_apply), cam=self.cam)
+                    sat_conf=self.sat_conf, sat_method=self.sat_method, sat_apply=bool(self.sat_apply), cam=self.cam,
+                    people=[[int(a), int(b)] for a, b in self.people])
 
 
 _RANK = {"low": 0, "medium": 1, "high": 2}
@@ -141,8 +143,16 @@ class _Identities:
     def assign(self, faces: list[dict]) -> list[int | None]:
         cand = []
         for fi, f in enumerate(faces):
-            sims = sorted(((similarity(f, p), gi) for gi, p in enumerate(self.protos)), reverse=True)
-            if not sims or sims[0][0] < LINK_ID:
+            # 사람이 붙인 이름표(ident)가 있는 얼굴은 같은 이름표끼리만 묶인다 ("다른 사람"으로 떼어 낸 얼굴이
+            # 닮았다는 이유로 다시 붙지 않게). 이름표가 없는 얼굴은 닮은 인물에 붙되, 떼어 낸 얼굴에는 붙지 않는다
+            def sim(p, f=f):
+                if f.get("ident") is not None:
+                    return 1.0 if p.get("ident") == f["ident"] else 0.0
+                if str(p.get("ident") or "").startswith("solo:"):
+                    return 0.0
+                return similarity({"emb": f.get("emb")}, {"emb": p.get("emb")})
+            sims = sorted(((sim(p), gi) for gi, p in enumerate(self.protos)), reverse=True)
+            if not sims or sims[0][0] < link_threshold(f):
                 continue
             # 둘 이상의 인물과 비슷하게 닮았으면 누구인지 모르는 얼굴이다. 틀리게 잇느니 잇지 않는다
             if len(sims) > 1 and sims[0][0] < 1.0 and sims[0][0] - sims[1][0] < LINK_MARGIN:
@@ -432,6 +442,9 @@ def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference"
 
     _match_black(usable, res, stats, anchor, ref_id, opts, info)
     _match_sat(usable, res, stats, faces, gid_of, anchor, ref_id, opts, info)
+    for sid, gids in gid_of.items():
+        if sid in res:
+            res[sid].people = [[f.get("fi", n), g] for n, (f, g) in enumerate(zip(faces[sid], gids)) if g is not None]
     return {k: v.asdict() for k, v in res.items()}, info
 
 

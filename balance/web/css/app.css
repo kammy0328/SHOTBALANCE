@@ -382,6 +382,39 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 .notes svg { width: 13px; height: 13px; margin-top: 2px; color: var(--k5); }
 .notes li.is-warn svg { color: var(--warn); }
 .m-group .tiny-btn { margin-top: 12px; }
+.rail-foot { display: grid; gap: 6px; }
+.ghost-btn.has-news { border-style: solid; border-color: var(--k6); color: var(--k8); }
+.strength { display: grid; grid-template-columns: minmax(0, 1fr) 40px; gap: 8px; align-items: center; }
+.strength input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 18px; background: transparent; cursor: pointer; }
+.strength input[type="range"]::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: linear-gradient(90deg, var(--k7) var(--p, 100%), var(--k3) var(--p, 100%)); }
+.strength input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; margin-top: -4.5px; border-radius: 50%; background: var(--k8); }
+.strength input[type="range"]:focus-visible { outline: 1.5px solid var(--k6); outline-offset: 3px; border-radius: 4px; }
+.strength output { font: 500 12px/1 var(--mono, var(--font)); color: var(--k7); text-align: right; font-variant-numeric: tabular-nums; }
+.people { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--k3); }
+.people-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--k7); }
+.people-hint { font-size: 11.5px; color: var(--k5); }
+.people-list { display: grid; gap: 8px; margin-top: 8px; }
+.person { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 6px; align-items: start; }
+.person-n { font-size: 11px; color: var(--k5); line-height: 34px; font-variant-numeric: tabular-nums; }
+.person.is-edited .person-n { color: var(--k8); }
+.person-faces { display: flex; flex-wrap: wrap; gap: 4px; }
+.face { width: 34px; height: 34px; border-radius: 50%; overflow: hidden; background: var(--k3); position: relative; box-shadow: 0 0 0 1px var(--k3); transition: transform .12s var(--ease), box-shadow .12s; }
+.face img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.face span { position: absolute; inset: 0; display: grid; place-items: center; font-size: 10.5px; color: var(--k6); }
+.face:hover { transform: scale(1.08); }
+.face.is-on { box-shadow: 0 0 0 2px var(--k8); }
+.people-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+.people-actions .btn { height: 26px; padding: 0 9px; font-size: 11.5px; }
+.people-actions .tiny-btn { margin: 0 0 0 auto; }
+.sug { padding: 8px; border-radius: 8px; }
+.sug + .sug { border-top: 1px solid var(--k3); border-radius: 0 0 8px 8px; }
+.sug-strip { display: flex; gap: 3px; overflow: hidden; }
+.sug-strip img { width: 76px; height: 43px; object-fit: cover; border-radius: 3px; background: var(--k3); flex: none; }
+.sug-strip .sug-more { display: grid; place-items: center; min-width: 34px; font-size: 11.5px; color: var(--k5); }
+.sug-row { display: flex; align-items: center; gap: 8px; margin-top: 7px; font-size: 12px; color: var(--k6); }
+.sug-row span { margin-right: auto; font-variant-numeric: tabular-nums; }
+.sug-row .btn { height: 26px; padding: 0 10px; font-size: 11.5px; }
+.pop.is-sug { max-width: 440px; width: 440px; }
 
 /* ───────────────────────────────────────────── 노출 띠 (스텝 웨지) */
 .wedge { grid-area: wedge; background: var(--k1); border-top: 1px solid var(--k3); display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr); align-items: center; }

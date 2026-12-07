@@ -306,6 +306,10 @@ class ResolveSession:
         """새로 만든 LUT 파일을 Resolve 가 찾도록 목록을 다시 읽게 한다."""
         return bool(_call(self._project(), "RefreshLUTList", default=False))
 
+    def export_still(self, path) -> bool:
+        """지금 재생헤드 프레임을 (그레이딩이 적용된 그대로) 파일로 내보낸다."""
+        return bool(_call(self._project(), "ExportCurrentFrameAsStill", str(path), default=False))
+
     def goto(self, cut_id: str, at_start: bool = False) -> bool:
         item = self._items.get(cut_id)
         if item is None or self._timeline is None:

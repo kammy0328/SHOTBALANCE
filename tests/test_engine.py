@@ -389,6 +389,43 @@ def test_values_follow_the_source_after_reedit(tmp_path):
     assert again.cut(k1)["intent"]["exp"] == 0.667
 
 
+def test_strength_and_people(eng):
+    """맞춤 강도와 인물 묶음 고치기."""
+    s = eng.state()
+    studio = next(g for g in s["groups"] if g["name"] == "스튜디오")
+    c = by_name(s, "A001C012")
+    full = c["total"]
+    eng.update_group(studio["id"], strength=0.5)
+    settle(eng)
+    half = by_name(eng.state(), "A001C012")["total"]
+    assert abs(half["auto_exp"] - 0.5 * full["auto_exp"]) < 1e-3 and np.allclose(np.array(half["offset"]), 0.5 * np.array(full["offset"]), atol=1e-5)
+    eng.update_group(studio["id"], strength=1.0)
+    settle(eng)
+    assert by_name(eng.state(), "A001C012")["total"]["slope"] == full["slope"]
+    # 인물: 세 명이 구분돼 있고 얼굴 썸네일이 있다
+    people = studio["people"]
+    assert len(people) == 3 and all(f["thumb"] for p in people for f in p["faces"])
+    n0 = sorted(len(p["faces"]) for p in people)
+    grp = lambda: next(g for g in eng.state()["groups"] if g["id"] == studio["id"])["people"]
+    # 얼굴 하나를 떼어 내면 그 얼굴만 다른 사람이 된다
+    a, b = people[0]["faces"][0], people[0]["faces"][1]
+    eng.set_people(studio["id"], "split", [[a["key"], a["fi"]]])
+    settle(eng)
+    after = grp()
+    assert len(after) == 4 and sorted(len(p["faces"]) for p in after)[0] == 1 and sum(p["edited"] for p in after) == 1
+    # 떼어 낸 얼굴을 원래 인물의 다른 얼굴과 합치면 다시 한 사람이 된다
+    eng.set_people(studio["id"], "merge", [[a["key"], a["fi"]], [b["key"], b["fi"]]])
+    settle(eng)
+    merged = grp()
+    assert sorted(len(p["faces"]) for p in merged) == n0 and sum(p["edited"] for p in merged) == 1
+    eng.set_people(studio["id"], "reset", [])
+    settle(eng)
+    back = grp()
+    assert sorted(len(p["faces"]) for p in back) == n0 and not any(p["edited"] for p in back)
+    assert by_name(eng.state(), "A001C012")["total"]["slope"] == full["slope"]
+    eng.undo_stack.clear()
+
+
 def test_sync_other_timeline(eng):
     """티저처럼 같은 소스를 쓰는 다른 타임라인에 값을 복사한다."""
     s = eng.state()
@@ -430,3 +467,50 @@ def test_helpers():
     assert frames_to_tc(86400 + 25, 23.976) == "01:00:01:01"
     assert frames_to_tc(1800, 29.97, drop=True) == "00:01:00;02"
     assert frames_to_tc(17982, 29.97, drop=True) == "00:10:00;00"
+
+
+def test_group_suggestion(eng):
+    """그룹에 들지 않은 컷에서 같은 세팅을 찾아 제안하고, 받아들이면 그룹이 된다."""
+    s = eng.state()
+    studio = next(g for g in s["groups"] if g["name"] == "스튜디오")
+    keys = [c["key"] for c in s["cuts"] if c["group"] == studio["id"]]
+    n_groups = len(s["groups"])
+    eng.delete_group(studio["id"])
+    eng.suggest_groups()
+    wait(lambda: eng.job is None, 120)
+    sug = [x["keys"] for x in eng.state()["suggestions"]]
+    assert sug and all(len(x) >= 2 for x in sug)
+    best = max(sug, key=len)
+    hit = [x for x in sug if set(x) & set(keys)]
+    print("SUG", [len(x) for x in sug], sum(len(x) for x in hit))
+    assert all(set(x) <= set(keys) for x in hit)              # 다른 세트의 컷과 섞지 않는다
+    assert sum(len(x) for x in hit) >= 6                      # 같은 세트의 컷 대부분을 찾는다
+    eng.resolve_suggestion(sug.index(best), True)
+    wait(lambda: eng.job is None, 120)
+    settle(eng)
+    s2 = eng.state()
+    assert len(s2["groups"]) == n_groups and len(s2["suggestions"]) == len(sug) - 1
+    made = next(g for g in s2["groups"] if g["id"] not in {g["id"] for g in s["groups"]})
+    assert made["count"] == len(best) and made["analyzed"] == len(best)
+    eng.resolve_suggestion(0, False) if s2["suggestions"] else None
+    eng.undo_stack.clear()
+
+
+def test_node_check(eng):
+    """노드 점검: 시험 값을 써 보고 스틸로 판정한 뒤 원래 값으로 되돌린다."""
+    from balance.resolve.mock import MockProject
+    c = next(c for c in eng.state()["cuts"] if c["node"] and c["group"] and abs(c["total"]["exp"]) > 0.05)
+    settle(eng)
+    before = slope_of(eng, c["id"])
+    cases = [({}, "ok"), ({"node_dead": True}, "no_effect"), ({"node_linear": False}, "not_linear"), ({"lum_mix": 1.0}, "lum_mix")]
+    try:
+        for flags, want in cases:
+            for k, v in {"node_dead": False, "node_linear": True, "lum_mix": 0.0, **flags}.items():
+                setattr(MockProject, k, v)
+            eng.last_check = None
+            eng.check_node(c["key"])
+            wait(lambda: eng.last_check is not None, 30)
+            assert eng.last_check["code"] == want, (flags, eng.last_check)
+            assert np.allclose(slope_of(eng, c["id"]), before)        # 원래 값으로 돌아왔다
+    finally:
+        MockProject.node_dead, MockProject.node_linear, MockProject.lum_mix = False, True, 0.0
