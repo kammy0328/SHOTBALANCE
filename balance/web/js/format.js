@@ -89,6 +89,7 @@ export const NOTE = {
   black_unsure: ["화면에 확실한 블랙이 없어 블랙 값은 제안만 합니다", false],
   black_no_skin: ["스킨으로 이어진 컷이 아니라 블랙 값은 제안만 합니다", false],
   black_large: ["블랙 차이가 커서 헤이즈가 아니라 피사체 차이로 봤습니다", true],
+  light_on_skin: ["인물에만 다른 색 조명이 들어간 컷으로 보여, 화면이 뒷받침하는 만큼만 색을 맞췄습니다", false],
   face_weak: ["얼굴이 작거나 흐려서 스킨 측정이 불안합니다", true],
   face_soft: ["얼굴이 작은 편이라 신뢰도를 한 단계 낮췄습니다", false],
   people_disagree: ["인물마다 필요한 보정이 0.6 스톱 넘게 다릅니다. 인물별로 조명이 다른 컷입니다", true],

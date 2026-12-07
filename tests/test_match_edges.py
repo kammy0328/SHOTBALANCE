@@ -67,3 +67,17 @@ def test_no_shared_person_uses_scene_weakly_and_keeps_colour():
     res, _ = match_group(shots, "c1", mode="continuity")
     assert res["c2"]["method"] == "edge_scene" and res["c2"]["wb"] == [1.0, 1.0, 1.0] and not res["c2"]["wb_apply"]
     assert res["c2"]["exp"] < 0 and "edge_no_person" in res["c2"]["notes"]
+
+
+def test_light_on_person_is_not_erased_but_camera_wb_is_fixed():
+    warm = np.array([1.25, 1.0, 0.85])
+    spot = _shot(2, warm)                       # 인물에만 웜톤 조명: 배경의 중성색은 기준과 같다
+    cam = _shot(3, warm)                        # 카메라 WB 가 다른 컷: 배경도 같은 만큼 움직였다
+    cam.analysis["stats"]["chroma_neutral"] = [0.05 + float(np.log2(1.25)), -0.05 + float(np.log2(0.85))]
+    res, _ = match_group([_shot(1, 1.0), spot, cam], "c1", mode="reference")
+    lw = lambda r: np.log2(np.asarray(r["wb"]))            # noqa: E731
+    # 조명: 요구는 r−0.32 b+0.23 이지만 여유(0.08)까지만 움직인다
+    assert "light_on_skin" in res["c2"]["notes"] and np.max(np.abs(lw(res["c2"])[[0, 2]] - lw(res["c2"])[1])) < 0.1
+    # 카메라: 그대로 다 맞춘다
+    d = lw(res["c3"])
+    assert "light_on_skin" not in res["c3"]["notes"] and abs((d[0] - d[1]) + np.log2(1.25)) < 0.03 and abs((d[2] - d[1]) + np.log2(0.85)) < 0.03

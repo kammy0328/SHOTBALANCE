@@ -47,6 +47,14 @@ def _fatal(text: str, icon: int = 0x10) -> None:
             ctypes.windll.user32.MessageBoxW(None, text[:1500], APP_NAME, icon)
         except Exception:  # noqa: BLE001
             pass
+    elif sys.platform == "darwin":
+        try:
+            import subprocess
+            msg = text[:900].replace("\\", "/").replace('"', "'")
+            subprocess.run(["osascript", "-e", f'display dialog "{msg}" with title "{APP_NAME}" buttons {{"확인"}} default button 1'],
+                           check=False, timeout=600)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:

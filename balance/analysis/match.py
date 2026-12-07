@@ -39,6 +39,8 @@ class MatchOptions:
     sat_split: float = 0.15       # 메타데이터가 같을 때, 채도 추정값이 이만큼(log2, 약 11%) 벌어져야 다른 카메라로 본다
     sat_min_bg: float = 0.10      # 배경색이 화면의 이 비율 이상을 차지해야 채도 기준으로 쓴다
     sat_limit: float = 0.6        # 자동 채도 한계 (log2. 0.66배 ~ 1.5배)
+    wb_guard: bool = True         # 스킨이 요구하는 색 이동을 화면의 중성색이 뒷받침하는 만큼만 받아들인다
+    wb_guard_tol: float = 0.08    # 그 판단의 여유 (log2 색도)
     edge_prior: float = 0.02      # 컷 경계 맞춤: 원래 값에서 벗어나지 않으려는 힘 (경계 하나의 무게가 1 안팎)
     edge_max: float = 2.0         # 컷 경계 맞춤: 경계의 차이가 이보다 크면 카메라 차이가 아니라 조명이 바뀐 것으로 보고 잇지 않는다
     edge_huber: float = 0.4       # 컷 경계 맞춤: 이보다 크게 어긋나는 경계는 조명이 바뀐 것으로 보고 덜 믿는다 (스톱)
@@ -416,11 +418,26 @@ def match_group(shots: list[ShotIn], ref_id: str | None, mode: str = "reference"
         skin = _wmean([f["rgb"] for f, _ in linked], [f["quality"] for f, _ in linked])
         anchor[sid] = np.asarray(skin, np.float64)
         exp, wb = split_gain(gl, skin)
+        guarded = False
+        if opts.wb_guard and not ref_no_face:
+            # 카메라의 WB 가 다르면 스킨과 배경이 함께 움직인다. 스킨만 크게 다르면 인물에만 다른 색 조명이 들어간 것이라
+            # 그대로 맞추면 의도한 조명색을 지워 버린다 (웜톤 조명을 쿨톤으로). 화면이 뒷받침하는 만큼만 맞춘다
+            lw = np.log2(wb)
+            want = np.array([lw[0] - lw[1], lw[2] - lw[1]])
+            scene = np.asarray(stats[ref_id]["chroma_neutral"], np.float64) - np.asarray(stats[sid]["chroma_neutral"], np.float64)
+            lo = np.minimum(0.0, scene) - opts.wb_guard_tol
+            hi = np.maximum(0.0, scene) + opts.wb_guard_tol
+            kept = np.clip(want, lo, hi)
+            if float(np.max(np.abs(want - kept))) > 0.02:
+                guarded = float(np.max(np.abs(want - kept))) > 0.1
+                wb = _normalize_wb(np.array([2.0 ** kept[0], 1.0, 2.0 ** kept[1]]), skin)
         q = float(np.mean([f["quality"] for f, _ in linked]))
         conf = "high" if (q >= 0.45 and hop[sid] <= 2 and spread[sid] <= 0.25) else "medium"
         if q < 0.3 or spread[sid] > 0.6:
             conf = "low"
         r = Auto(exp=exp, wb=list(wb), exp_conf=conf, wb_conf=conf, method="skin", wb_method="skin")
+        if guarded:
+            r.notes.append("light_on_skin")
         # 신뢰도가 높지 않은 이유를 남긴다
         if q < 0.3:
             r.notes.append("face_weak")
