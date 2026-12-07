@@ -37,7 +37,7 @@ jobs:
           files: dist/ShotBalance.exe
 
   macos:
-    runs-on: macos-14            # Apple Silicon (M1 이상)
+    runs-on: macos-latest        # Apple Silicon (M1 이상)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
