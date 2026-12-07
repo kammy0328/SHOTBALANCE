@@ -17,7 +17,7 @@ import numpy as np
 
 from ..color import spaces
 from ..color.gamuts import EXPOSURE_W
-from .faces import SAME_ID, similarity
+from .faces import LINK_ID, LINK_MARGIN, similarity
 from .measure import ANCHOR_KEYS
 
 W64 = EXPOSURE_W.astype(np.float64)
@@ -141,10 +141,13 @@ class _Identities:
     def assign(self, faces: list[dict]) -> list[int | None]:
         cand = []
         for fi, f in enumerate(faces):
-            for gi, p in enumerate(self.protos):
-                s = similarity(f, p)
-                if s >= SAME_ID:
-                    cand.append((s, fi, gi))
+            sims = sorted(((similarity(f, p), gi) for gi, p in enumerate(self.protos)), reverse=True)
+            if not sims or sims[0][0] < LINK_ID:
+                continue
+            # 둘 이상의 인물과 비슷하게 닮았으면 누구인지 모르는 얼굴이다. 틀리게 잇느니 잇지 않는다
+            if len(sims) > 1 and sims[0][0] < 1.0 and sims[0][0] - sims[1][0] < LINK_MARGIN:
+                continue
+            cand.append((sims[0][0], fi, sims[0][1]))
         cand.sort(reverse=True)
         out: list[int | None] = [None] * len(faces)
         used: set[int] = set()

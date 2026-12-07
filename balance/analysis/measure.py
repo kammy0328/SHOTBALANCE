@@ -260,9 +260,70 @@ def sample_skin(lin: np.ndarray, lm, clipped: np.ndarray | None = None, score: f
 
     n = sum(p["n"] for p in parts)
     rgb = sum(p["rgb"] * p["n"] for p in parts) / n
+    face = _face_skin(lin, clipped, ec + 0.45 * hgt * v, u, v, 1.0 * d, 1.25 * hgt, rgb)
     clip = float(np.mean([p["clip"] for p in parts]))
     s_size = float(np.clip((d - 8.0) / 32.0, 0.0, 1.0))
     s_det = float(np.clip((score - 0.6) / 0.3, 0.0, 1.0))
     quality = (0.35 + 0.65 * s_size) * (0.5 + 0.5 * s_det) * agree * float(np.clip(1.0 - 2.0 * clip, 0.2, 1.0))
     return dict(rgb=[float(x) for x in rgb], e=float(rgb @ EXPOSURE_W), n=int(n), quality=float(quality),
-                clip=clip, iod=d)
+                clip=clip, iod=d, rgb_face=face[0] if face else None, face_n=face[1] if face else 0)
+
+
+def _face_skin(lin, clipped, center, u, v, ru: float, rv: float, seed_rgb) -> tuple[list, int] | None:
+    """얼굴 타원 안에서 볼과 색이 같은 픽셀(스킨)을 모아, 그중 밝은 쪽(55~90%)의 평균색을 돌려준다.
+
+    볼의 작은 패치는 조명이 한쪽에서 강하게 들어오면 컷마다 빛이 걸리는 정도가 달라져 값이 흔들린다.
+    얼굴 전체에서 빛을 받는 쪽을 재면 조명 방향이 바뀌어도 덜 흔들린다. 가장 밝은 10% 는 광(스페큘러)이라 뺀다."""
+    h, w = lin.shape[:2]
+    r = float(max(ru, rv))
+    x0, x1 = int(max(0, center[0] - r)), int(min(w, center[0] + r + 1))
+    y0, y1 = int(max(0, center[1] - r)), int(min(h, center[1] + r + 1))
+    if x1 - x0 < 6 or y1 - y0 < 6:
+        return None
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    dx, dy = xx - center[0], yy - center[1]
+    inside = ((dx * u[0] + dy * u[1]) / ru) ** 2 + ((dx * v[0] + dy * v[1]) / rv) ** 2 <= 1.0
+    px = lin[y0:y1, x0:x1]
+    ok = inside & (px.min(axis=-1) > 1e-5)
+    if clipped is not None:
+        ok &= ~clipped[y0:y1, x0:x1]
+    seed = np.maximum(np.asarray(seed_rgb, np.float32), 1e-5)
+    se = float(weighted(seed, EXPOSURE_W))
+    safe = np.maximum(px, 1e-5)
+    lr = np.log2(safe[..., 0] / safe[..., 1]) - np.log2(seed[0] / seed[1])
+    lb = np.log2(safe[..., 2] / safe[..., 1]) - np.log2(seed[2] / seed[1])
+    e = weighted(px, EXPOSURE_W)
+    ok &= (lr * lr + lb * lb < 0.22 ** 2) & (e > se / 6.0) & (e < se * 6.0)
+    if int(ok.sum()) < 40:
+        return None
+    sel, es = px[ok], e[ok]
+    lo, hi = np.percentile(es, [55, 90])
+    band = (es >= lo) & (es <= hi)
+    if int(band.sum()) < 12:
+        return None
+    return [float(x) for x in sel[band].mean(axis=0)], int(ok.sum())
+
+
+def robust_step(prev: np.ndarray, cur: np.ndarray, grid: int = 12) -> float:
+    """연속한 두 프레임 사이의 조명 변화(스톱). 화면을 블록으로 나눠 블록마다 밝기 비를 구하고 그 중앙값을 쓴다.
+    조명이 변하면 모든 블록이 같이 움직이고, 카메라나 피사체가 움직이면 블록마다 제각각이라 중앙값에 안 잡힌다.
+    블록들이 중앙값 근처에 모이지도 않고 같은 방향으로 움직이지도 않으면 움직임으로 보고 0 을 돌려준다."""
+    h, w = prev.shape[:2]
+    bh, bw = h // grid, w // grid
+    if bh < 2 or bw < 2:
+        return 0.0
+    def blocks(e):
+        return e[: bh * grid, : bw * grid].reshape(grid, bh, grid, bw).mean(axis=(1, 3)).reshape(-1)
+    a, b = blocks(prev), blocks(cur)
+    ok = (a > 1e-4) & (b > 1e-4)
+    if int(ok.sum()) < grid * grid // 3:
+        return 0.0
+    r = np.log2(b[ok] / a[ok])
+    med = float(np.median(r))
+    if float(np.mean(np.abs(r - med) < 0.08)) >= 0.5:
+        return med                                   # 화면 전체가 같은 양만큼 변했다
+    # 조명 일부만 깜빡이면 변화량은 블록마다 달라도 방향은 같다. 움직임은 밝아진 블록과 어두워진 블록이 섞인다
+    moved = np.abs(r) > 0.03
+    if float(moved.mean()) < 0.3:
+        return 0.0
+    return med if float(np.mean(np.sign(r[moved]) == np.sign(med))) >= 0.85 else 0.0

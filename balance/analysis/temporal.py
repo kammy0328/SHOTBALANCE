@@ -17,8 +17,10 @@ STEADY_SPREAD = 0.10      # 스톱. 이보다 작으면 변화 없음으로 본�
 REP_TOL = 0.06            # 대표 레벨에서 이 안에 드는 프레임을 측정에 쓴다 (모자라면 가까운 순)
 
 
-def classify(sparse_idx, sparse_lv, burst_idx, burst_lv) -> dict:
-    """sparse: 컷 전체에 고르게 뽑은 프레임, burst: 연속 프레임. 레벨 단위는 log2(스톱)."""
+def classify(sparse_idx, sparse_lv, burst_idx, burst_lv, burst_light=None) -> dict:
+    """sparse: 컷 전체에 고르게 뽑은 프레임, burst: 연속 프레임. 레벨 단위는 log2(스톱).
+    burst_light: 연속 구간에서 움직임을 걸러 낸 조명 변화의 누적값 (measure.robust_step). 주면, 화면 밝기는
+    변했는데 조명 변화는 없는 컷(핸드헬드, 빠른 움직임)을 출렁임 · 플리커로 부르지 않는다."""
     si = np.asarray(sparse_idx, np.float64)
     sl = np.asarray(sparse_lv, np.float64)
     bl = np.asarray(burst_lv, np.float64)
@@ -30,6 +32,8 @@ def classify(sparse_idx, sparse_lv, burst_idx, burst_lv) -> dict:
     med = float(np.median(all_lv))
     spread = float(np.percentile(all_lv, 95) - np.percentile(all_lv, 5)) if n >= 4 else float(all_lv.max() - all_lv.min())
     kind, rep = "steady", med
+    light = None if burst_light is None or len(burst_light) < 4 else float(np.ptp(np.asarray(burst_light, np.float64)))
+    moving = light is not None and light < STEADY_SPREAD          # 조명은 그대로인데 화면이 변했다
 
     if spread >= STEADY_SPREAD and n >= 5:
         dev = all_lv - med
@@ -48,6 +52,8 @@ def classify(sparse_idx, sparse_lv, burst_idx, burst_lv) -> dict:
             kind, rep = "strobe", float(np.median(all_lv[inl]))
         elif abs(corr) > 0.9 and np.ptp(sl) > 0.25 and burst_spread < 0.5 * np.ptp(sl):
             kind, rep = "ramp", med
+        elif moving:
+            kind, rep = "steady", med
         elif gap > max(0.15, 0.35 * (srt[-1] - srt[0])) and min(lo_n, hi_n) >= max(2, int(0.12 * n)):
             kind, rep = "flicker", float(np.median(srt[gi + 1:]))
         else:
@@ -66,7 +72,8 @@ def classify(sparse_idx, sparse_lv, burst_idx, burst_lv) -> dict:
     close = [int(all_idx[k]) for k in order if abs(all_lv[k] - rep) <= REP_TOL]
     if len(set(close)) < 3:
         close = [int(all_idx[k]) for k in order[:3]]
-    return dict(kind=kind, spread=round(spread, 4), rep=rep, rep_frames=sorted(set(close)))
+    return dict(kind=kind, spread=round(spread, 4), rep=rep, rep_frames=sorted(set(close)),
+                light=None if light is None else round(light, 4))
 
 
 def pick_spread(frames: list[int], k: int) -> list[int]:
