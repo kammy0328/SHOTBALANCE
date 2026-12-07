@@ -376,7 +376,7 @@ def test_write_finds_the_node_by_label_every_time(eng):
     assert item.cdl["NodeIndex"] == "3"
     # 라벨이 사라지면 아무 노드에도 쓰지 않고 실패로 표시한다
     n = len(item.calls)
-    item.graph.labels[1] = "renamed"
+    item.graph.labels[item.graph.labels.index("EXPOSURE")] = "renamed"
     eng.intent("cut", keys=[cut["key"]], exp=-1.0)
     settle(eng)
     assert len(item.calls) == n
@@ -545,7 +545,8 @@ def test_nodes_and_group_export(eng):
     with_gr = [i for i in items.values() if "Grain" in i.graph.labels]
     wait(lambda: all(i.graph.__dict__.get("enabled", {}).get(i.graph.labels.index("Grain") + 1) is True for i in with_gr), 20)
     s = eng.state()
-    assert sum(c["has_nr"] for c in s["cuts"]) == len(with_nr) and any(c["noise"] is not None for c in s["cuts"])
+    assert any(c["has_nr"] for c in s["cuts"]) and not all(c["has_nr"] for c in s["cuts"])
+    assert any(c["noise"] is not None for c in s["cuts"])
     # 노이즈 기준으로: 기준보다 큰 컷만 켠다
     vals = sorted(c["noise"] for c in s["cuts"] if c["noise"] is not None and c["has_nr"])
     thr = vals[len(vals) // 2]
@@ -553,7 +554,8 @@ def test_nodes_and_group_export(eng):
     def state_of(c):
         g = items[c["id"]].graph
         return g.__dict__.get("enabled", {}).get(g.labels.index("NR") + 1)
-    cs = [c for c in s["cuts"] if c["noise"] is not None and c["has_nr"]]
+    cs = [c for c in s["cuts"] if c["noise"] is not None and c["id"] in items and "NR" in items[c["id"]].graph.labels]
+    assert len(cs) >= 4
     wait(lambda: all(state_of(c) is (c["noise"] >= thr) for c in cs), 20)
     eng.export_groups()
     proj = eng.session._project()

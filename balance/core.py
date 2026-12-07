@@ -1117,7 +1117,7 @@ class Engine:
             for k, v in kw.items():
                 if k not in config.DEFAULT_SETTINGS:
                     continue
-                if k in ("node_label", "match_label"):
+                if k in ("node_label", "match_label", "nr_label", "grain_label"):
                     v = str(v).strip()[:40] or config.DEFAULT_SETTINGS[k]
                     rescan = rescan or v != st[k]
                 elif k == "density":

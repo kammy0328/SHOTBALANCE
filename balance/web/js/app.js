@@ -794,6 +794,49 @@ function peopleAct(action) {
   act("people", { gid: g.id, action, faces });
 }
 
+/* ────────────────────────────────────────────────────── NR · Grain 노드 */
+function nodesPop() {
+  const st = ui.st, s = st.settings, cuts = st.cuts;
+  const nNr = cuts.filter((c) => c.has_nr).length, nGr = cuts.filter((c) => c.has_grain).length;
+  const meas = cuts.filter((c) => c.noise != null && c.has_nr).map((c) => c.noise).sort((a, b) => a - b);
+  const todo = cuts.filter((c) => c.media_ok && c.noise == null).length;
+  const lo = meas.length ? meas[0] : 0, hi = meas.length ? meas[meas.length - 1] : 1;
+  const mid = meas.length ? meas[Math.floor(meas.length / 2)] : 0;
+  const row = (which, label, n) => `<div class="pop-row"><span>${which === "nr" ? "노이즈 리덕션" : "그레인"}<small>라벨 <input type="text" data-set="${which}_label" value="${F.esc(label)}" maxlength="40" spellcheck="false" style="width:74px"> , ${n}컷에 있음</small></span>
+      <span class="pair"><button class="btn" data-node="${which}" data-on="1">전부 켜기</button><button class="btn" data-node="${which}" data-on="0">전부 끄기</button></span></div>`;
+  const p = h("div", "pop is-wide", `<h3>NR · Grain 노드</h3>
+    <p class="pop-text">노드 라벨로 찾아 모든 컷에서 한꺼번에 켜고 끕니다. 컷을 골라 두면 고른 컷에만 적용합니다. Resolve 19 이상에서 됩니다.</p>
+    ${row("nr", s.nr_label, nNr)}${row("grain", s.grain_label, nGr)}
+    <div class="pop-sep"></div>
+    <div class="pop-row"><span>노이즈가 많은 컷만 NR 켜기<small id="nz-note"></small></span></div>
+    ${meas.length >= 2 ? `<div class="strength" style="padding:0 12px 8px"><input type="range" id="nz-thr" min="0" max="1000" value="500" aria-label="노이즈 기준"><output id="nz-out"></output></div>
+      <div class="pop-row"><span></span><button class="btn is-solid" id="nz-apply">이 기준으로 적용</button></div>` : ""}
+    ${todo ? `<button class="pop-item" data-do="analyze-all">${icon("i-refresh")}아직 재지 않은 ${todo}컷의 노이즈 측정</button>` : ""}`);
+  const thr = () => { const r = $("#nz-thr", p); const t = r ? Number(r.value) / 1000 : 0.5; return lo * Math.pow(hi / Math.max(lo, 1e-9), t); };
+  const upd = () => {
+    const note = $("#nz-note", p);
+    if (meas.length < 2) { note.textContent = todo ? "먼저 노이즈를 측정해야 합니다" : "NR 노드가 있는 분석된 컷이 없습니다"; return; }
+    const t = thr(), on = meas.filter((v) => v >= t).length;
+    $("#nz-out", p).textContent = on + "컷";
+    $("#nz-thr", p).style.setProperty("--p", $("#nz-thr", p).value / 10 + "%");
+    note.textContent = `측정한 ${meas.length}컷 중 ${on}컷은 켜고 ${meas.length - on}컷은 끕니다. 줄인 화면에서 잰 상대값이라 결과를 눈으로 확인하세요`;
+  };
+  if (meas.length >= 2) {
+    const r = $("#nz-thr", p);
+    r.value = String(Math.round(1000 * Math.log(Math.max(mid, 1e-9) / Math.max(lo, 1e-9)) / Math.max(Math.log(hi / Math.max(lo, 1e-9)), 1e-9)));
+    r.addEventListener("input", upd);
+    $("#nz-apply", p).addEventListener("click", () => { act("nodes/auto", { threshold: thr() }); closePop(); });
+  }
+  upd();
+  p.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-node]");
+    if (b) { const keys = selKeys(); act("nodes", { which: b.dataset.node, on: b.dataset.on === "1", keys: keys.length ? keys : null }); return; }
+    if (e.target.closest('[data-do="analyze-all"]')) { closePop(); act("analyze/all"); toast("모든 컷의 노이즈를 측정합니다"); }
+  });
+  p.addEventListener("change", (e) => { const i = e.target.closest("input[data-set]"); if (i) act("settings", { [i.dataset.set]: i.value }); });
+  return p;
+}
+
 /* ────────────────────────────────────────────────────── 그룹 제안 */
 function suggestPop() {
   const st = ui.st, list = (st.suggestions || []).map((x, i) => ({ ...x, i })).filter((x) => x.keys.length);
@@ -970,7 +1013,9 @@ function settingsPop() {
     <label class="pop-row"><span>로그 소스 기본 입력<small>Resolve 에 입력 색공간이 지정돼 있지 않을 때</small></span>
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
+    <button class="pop-item" data-do="nodes">${icon("i-layers")}NR · Grain 노드 켜기/끄기</button>
     <button class="pop-item" data-do="import-groups">${icon("i-plus")}Resolve 의 그룹 가져오기</button>
+    <button class="pop-item" data-do="export-groups" title="ShotBalance 에서 만든 그룹을 같은 이름의 Resolve 컬러 그룹으로 만듭니다 (Resolve 19 이상)">${icon("i-plus")}그룹을 Resolve 컬러 그룹으로 내보내기</button>
     <button class="pop-item" data-do="rewrite">${icon("i-refresh")}모든 값을 Resolve 에 다시 쓰기</button>
     <button class="pop-item" data-do="check" title="고른 컷의 노드에 시험 값을 잠깐 써 보고, Resolve 가 내보낸 스틸로 Gamma · Lum Mix 설정을 확인합니다. 끝나면 원래 값으로 돌아옵니다">${icon("i-ring")}<span>고른 컷으로 노드 점검<small style="display:block;color:var(--k5);font-size:11.5px">실험 기능. 뷰어가 잠깐 밝아졌다가 돌아옵니다</small></span></button>
     ${(st.timelines || []).length > 1 ? `<button class="pop-item" data-do="timelines">${icon("i-layers")}다른 타임라인에 같은 값 쓰기</button>` : ""}
@@ -1116,6 +1161,8 @@ function wire() {
     else if (d === "rescan") act("rescan");
     else if (d === "node-guide") openPop(b, nodeGuidePop(), "node");
     else if (d === "import-groups") { closePop(); act("group/import", { source: "resolve" }); }
+    else if (d === "export-groups") { closePop(); act("group/export"); }
+    else if (d === "nodes") { openPop($("#btn-settings"), nodesPop(), "nodes"); }
     else if (d === "rewrite") { closePop(); act("apply", { force: true }); }
     else if (d === "check") { closePop(); const ks = selKeys(); if (ks.length === 1) act("check", { key: ks[0] }); else toast("점검할 컷을 하나만 고르세요"); }
     else if (d === "timelines") openPop($("#btn-settings"), timelinesPop(), "timelines");
