@@ -325,6 +325,21 @@ def test_input_space_override_marks_stale_then_recovers(eng):
     assert "display_source" in c["auto"]["notes"] and c["total"]["use_exp"]
 
 
+def test_rcm_project_input_space_when_clip_has_none(eng):
+    """RCM 에서 클립에 입력 색공간이 따로 없으면(빈 값 · 프로젝트 따름) 프로젝트의 입력 색공간을 쓴다."""
+    cut = dict(eng.by_key[by_name(eng.state(), "A001C007")["key"]][0])
+    old = dict(eng.conn)
+    try:
+        eng.conn.update(rcm=True, input_space="ARRI LogC4")
+        for raw in (None, "", "Project", "Same as Project"):
+            assert eng._space_for({**cut, "resolve_space": raw}) == ("logc4_awg4", "resolve"), raw
+        assert eng._space_for({**cut, "resolve_space": "S-Log3 S-Gamut3.Cine"})[0] == "slog3_sgamut3cine"   # 클립 지정이 우선
+        eng.conn.update(rcm=False)
+        assert eng._space_for({**cut, "resolve_space": None})[1] != "resolve"       # 색 관리가 아니면 프로젝트 값을 쓰지 않는다
+    finally:
+        eng.conn.clear(); eng.conn.update(old)
+
+
 def test_settings_di_offset_and_auto_apply_off(eng):
     cut = by_name(eng.state(), "A001C007")
     eng.set_settings(apply_mode="di_offset")

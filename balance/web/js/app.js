@@ -701,6 +701,11 @@ function renderMeter() {
     const ref = one || cuts[0];
     if (one && one.space_warn) { sn.textContent = one.space_warn; sn.classList.add("is-warn"); }
     else { sn.classList.remove("is-warn"); sn.textContent = spaces.size === 1 ? F.SPACE_SOURCE[ref.space_source] || "" : "컷마다 다릅니다"; }
+    // Resolve 가 알려 준 값을 그대로 보여 준다 (인식하지 못했을 때 무엇이 왔는지 알 수 있게)
+    const conn = ui.st.conn || {};
+    sn.title = `Resolve 클립: ${ref.space_raw || "(없음)"}\nResolve 프로젝트 입력: ${conn.input_space || "(없음)"}\n색 관리: ${conn.science || "(없음)"}`;
+    if (ref.space_source !== "resolve" && ref.space_source !== "user" && !(one && one.space_warn))
+      sn.textContent += ` · Resolve 클립 "${ref.space_raw || "없음"}", 프로젝트 "${conn.input_space || "없음"}"`;
 
     const notes = [];
     if (one) {

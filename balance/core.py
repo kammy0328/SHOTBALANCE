@@ -240,8 +240,9 @@ class Engine:
         if user in spaces.SPACES:
             return user, "user"
         sid = spaces.from_resolve_name(cut.get("resolve_space"))
-        if sid is None and cut.get("resolve_space") and self.conn.get("rcm"):
-            sid = spaces.from_resolve_name(self.conn.get("input_space"))    # '프로젝트 설정 따름' 인 클립
+        if sid is None and self.conn.get("rcm"):
+            # 클립에 따로 정한 값이 없거나('프로젝트 설정 따름', 빈 값) 모르는 이름이면 프로젝트의 입력 색공간을 따른다
+            sid = spaces.from_resolve_name(self.conn.get("input_space"))
         if sid:
             return sid, "resolve"
         if guess and guess.get("space") and guess.get("confidence", 0) >= 0.75:
@@ -1174,6 +1175,7 @@ class Engine:
                     "node": cut.get("node_index") is not None, "match_node": cut.get("match_index") is not None,
                     "retimed": bool(cut.get("retimed")),
                     "space": sid, "space_label": spaces.SPACES[sid].label, "space_source": ssrc, "space_warn": warn,
+                    "space_raw": cut.get("resolve_space") or "",
                     "analyzed": a is not None and not stale, "stale": stale, "busy": k in active,
                     "error": entry.get("error"),
                     "kind": a["temporal"]["kind"] if a else None, "faces": len(a["faces"]) if a else 0,
