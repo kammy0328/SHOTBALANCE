@@ -123,6 +123,7 @@ function renderBar() {
     btn.style.setProperty("--p", p);
     $("#progress").style.setProperty("--p", p);
     $("#match-label").textContent = job.cancel ? "멈추는 중" : job.kind === "models" ? (job.total > 2 ? `모델 받는 중 ${job.done}%` : "모델 받는 중")
+      : job.kind === "finish" ? `레벨 재는 중 ${job.done}/${job.total}`
       : job.kind === "suggest" ? `같은 세팅 찾는 중 ${job.done}/${job.total}`
       : job.kind === "sync" ? `타임라인에 쓰는 중 ${job.done}/${job.total}` : `분석 중 ${job.done}/${job.total}`;
     btn.title = "누르면 멈춥니다";
@@ -794,6 +795,38 @@ function peopleAct(action) {
   act("people", { gid: g.id, action, faces });
 }
 
+/* ────────────────────────────────────────────────────── 마지막 다듬기 */
+const FIN_WHY = { no_black: "화면에 블랙이 없음", black_far: "블랙이 많이 다름", white_far: "화이트가 많이 다름", white_clip: "화이트 클리핑", no_response: "노드가 반응하지 않음" };
+function finishPop() {
+  const st = ui.st, s = st.settings, f = st.finish, pc = (v) => v == null ? "–" : (v * 100).toFixed(1);
+  const n = st.cuts.filter((c) => c.has_trim).length, wrote = st.cuts.filter((c) => c.trim).length;
+  const rows = f ? f.rows.slice().sort((a, b) => a.index - b.index) : [];
+  const list = rows.map((r) => `<tr class="fin-${r.status}"><td>${F.pad2(r.index)}</td>
+    <td>${pc(r.black)}${r.status === "fixed" ? ` → ${pc(r.black_after)}` : ""}</td>
+    <td>${pc(r.white)}${r.status === "fixed" ? ` → ${pc(r.white_after)}` : ""}</td>
+    <td>${r.status === "fixed" ? "맞춤" : r.why.length ? r.why.map((w) => FIN_WHY[w] || w).join(", ") : "이미 맞음"}</td></tr>`).join("");
+  const p = h("div", "pop is-wide is-sug", `<h3>마지막 다듬기</h3>
+    <p class="pop-text">그레이딩이 끝난 화면을 Resolve 에서 컷마다 스틸로 뽑아 블랙과 화이트 레벨을 재고, 전체 중앙값에서 조금 벗어난 컷만 <b>${F.esc(s.trim_label)}</b> 노드로 맞춥니다. 블랙이 화면에 없거나 차이가 큰 컷은 다른 장면으로 보고 그대로 둡니다. 컷당 몇 초씩 걸리고, 그동안 재생헤드가 움직입니다.</p>
+    <div class="pop-row"><span>값을 쓸 노드<small>Grain 바로 앞에 두고 Gamma 는 기본값(Linear 아님)으로 둡니다. ${n}컷에 있음${wrote ? `, ${wrote}컷에 값을 씀` : ""}</small></span>
+      <input type="text" data-set="trim_label" value="${F.esc(s.trim_label)}" maxlength="40" spellcheck="false" style="width:90px"></div>
+    <div class="people-actions" style="padding:0 12px 10px">
+      <button class="btn is-solid" data-fin="run"${n ? "" : " disabled"}>재고 맞추기</button>
+      <button class="btn" data-fin="measure"${n ? "" : " disabled"}>재기만 하기</button>
+      <button class="tiny-btn" data-fin="reset"${wrote ? "" : " disabled"}>${F.esc(s.trim_label)} 값 지우기</button>
+    </div>
+    ${f ? `<div class="pop-sep"></div><div class="pop-row"><span>기준<small>블랙 ${pc(f.black)}%, 화이트 ${pc(f.white)}% (화면 신호 기준)</small></span></div>
+      <div class="fin-table"><table><thead><tr><th>컷</th><th>블랙 %</th><th>화이트 %</th><th></th></tr></thead><tbody>${list}</tbody></table></div>` : ""}`);
+  p.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-fin]"); if (!b || b.disabled) return;
+    const keys = selKeys();
+    closePop();
+    act("finish", { action: b.dataset.fin, keys: keys.length > 1 ? keys : null });
+    if (b.dataset.fin !== "reset") toast("Resolve 에서 컷마다 스틸을 뽑아 레벨을 잽니다. 끝날 때까지 Resolve 를 건드리지 마세요");
+  });
+  p.addEventListener("change", (e) => { const i = e.target.closest("input[data-set]"); if (i) act("settings", { [i.dataset.set]: i.value }); });
+  return p;
+}
+
 /* ────────────────────────────────────────────────────── NR · Grain 노드 */
 function nodesPop() {
   const st = ui.st, s = st.settings, cuts = st.cuts;
@@ -1013,6 +1046,7 @@ function settingsPop() {
     <label class="pop-row"><span>로그 소스 기본 입력<small>Resolve 에 입력 색공간이 지정돼 있지 않을 때</small></span>
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
+    <button class="pop-item" data-do="finish" title="그레이딩을 끝낸 뒤, 컷마다 조금씩 다른 블랙 · 화이트 레벨을 TRIM 노드로 맞춥니다">${icon("i-ring")}마지막 다듬기 (블랙 · 화이트)</button>
     <button class="pop-item" data-do="nodes">${icon("i-layers")}NR · Grain 노드 켜기/끄기</button>
     <button class="pop-item" data-do="import-groups">${icon("i-plus")}Resolve 의 그룹 가져오기</button>
     <button class="pop-item" data-do="export-groups" title="ShotBalance 에서 만든 그룹을 같은 이름의 Resolve 컬러 그룹으로 만듭니다 (Resolve 19 이상)">${icon("i-plus")}그룹을 Resolve 컬러 그룹으로 내보내기</button>
@@ -1162,6 +1196,7 @@ function wire() {
     else if (d === "node-guide") openPop(b, nodeGuidePop(), "node");
     else if (d === "import-groups") { closePop(); act("group/import", { source: "resolve" }); }
     else if (d === "export-groups") { closePop(); act("group/export"); }
+    else if (d === "finish") { openPop($("#btn-settings"), finishPop(), "finish"); }
     else if (d === "nodes") { openPop($("#btn-settings"), nodesPop(), "nodes"); }
     else if (d === "rewrite") { closePop(); act("apply", { force: true }); }
     else if (d === "check") { closePop(); const ks = selKeys(); if (ks.length === 1) act("check", { key: ks[0] }); else toast("점검할 컷을 하나만 고르세요"); }

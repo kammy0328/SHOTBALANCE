@@ -89,6 +89,7 @@ def _actions(engine: Engine, quit_cb):
         "settings": lambda d: engine.set_settings(**d),
         "goto": lambda d: engine.goto(str(d.get("id", "")), bool(d.get("start"))),
         "models": lambda d: engine.download_models(bool(d.get("hq"))),
+        "finish": lambda d: engine.finish(str(d.get("action", "run")), d.get("keys")),
         "nodes": lambda d: engine.set_nodes(str(d.get("which", "")), bool(d.get("on")), d.get("keys")),
         "nodes/auto": lambda d: engine.auto_nr(float(d.get("threshold", 0))),
         "analyze/all": lambda d: engine.analyze_all(),

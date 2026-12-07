@@ -138,6 +138,7 @@ class MockTimelineItem:
         if not 1 <= idx <= self.graph.GetNumNodes():
             return False
         self.cdl = dict(cdl)
+        self.__dict__.setdefault("cdls", {})[idx] = dict(cdl)
         self.calls.append(dict(cdl))
         return True
 
@@ -210,7 +211,19 @@ class MockProject:
         import cv2
         import numpy as np
         item = getattr(self.timeline, "current_item", None)
-        cdl = getattr(item, "cdl", None) or {}
+        labels = [lb.lower() for lb in getattr(getattr(item, "graph", None), "labels", [])]
+        cdls = getattr(item, "cdls", None) or {}
+
+        def node(name):
+            return cdls.get(labels.index(name) + 1, {}) if name in labels else {}
+
+        cdl = node("exposure") if labels else (getattr(item, "cdl", None) or {})
+        trim = node("trim")
+        t_slope = float(trim.get("Slope", "1 1 1").split()[0])
+        t_off = float(trim.get("Offset", "0 0 0").split()[0])
+        # 컷마다 조금씩 다른 블랙 · 화이트 (그레이딩 뒤에 남는 차이를 흉내 낸다)
+        seed = sum(ord(ch) for ch in str(getattr(item, "uid", "")))
+        lift, crush = (seed % 5) * 0.004, 1.0 + (seed % 3 - 1) * 0.02
         slope = np.array([float(v) for v in cdl.get("Slope", "1 1 1").split()])
         if self.node_dead:
             slope = np.ones(3)
@@ -225,6 +238,9 @@ class MockProject:
             code = log(y)
         else:
             code = np.clip(log(x) * slope, 0, 1)
+        if getattr(self, "finish_look", False):
+            code = code * crush + lift
+        code = np.clip(code * t_slope + t_off, 0, 1)             # TRIM 노드 (타임라인 로그에서 동작)
         lin = 2.0 ** ((code - 0.5327) / 0.0754) - 0.0075
         img = np.clip(np.maximum(lin, 0) / (np.maximum(lin, 0) + 0.6) * 1.6, 0, 1) ** (1 / 2.4)
         return bool(cv2.imwrite(str(path), (img[:, :, ::-1] * 255).astype(np.uint8)))
@@ -284,7 +300,7 @@ def demo_resolve(lut_root=None) -> MockResolve:
     for n, k in enumerate(EDIT_ORDER):
         shot, gname, _isref, dur = DEMO[k]
         grp = groups.setdefault(gname, MockColorGroup(gname)) if gname else None
-        labels = ["NR", "EXPOSURE", "MATCH", "LOOK", "Grain"]
+        labels = ["NR", "EXPOSURE", "MATCH", "LOOK", "TRIM", "Grain"]
         if shot.name == "A007C006_241105_R1AB":
             labels = ["MATCH", "LOOK", "Grain"]
         elif shot.name == "C001C002_241104_A35X":

@@ -330,6 +330,7 @@ export class DemoApi {
         break;
       }
       case "models": if (b.hq) this.toast("미리보기에서는 모델을 내려받지 않습니다"); break;
+      case "finish": this.toast("미리보기에서는 Resolve 가 없어 레벨을 재지 않습니다"); break;
       case "nodes": case "nodes/auto": case "group/export": this.toast("미리보기에서는 Resolve 가 없어 노드와 그룹을 바꾸지 않습니다"); break;
       case "analyze/all": this.toast("미리보기에서는 분석하지 않습니다"); break;
       case "check": this.toast("미리보기에서는 Resolve 가 없어 노드를 점검하지 않습니다"); break;

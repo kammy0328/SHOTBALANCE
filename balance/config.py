@@ -81,6 +81,7 @@ DEFAULT_SETTINGS = {
     "wb_enabled": True,                # WB 매칭 사용
     "black_enabled": True,             # 블랙/헤이즈 매칭 사용 (Linear Gain 방식에서만)
     "sat_enabled": True,               # 채도 매칭 사용 (MATCH 노드의 LUT)
+    "trim_label": "TRIM",              # 마지막 다듬기(블랙 · 화이트) 값을 쓸 노드의 라벨. Grain 바로 앞에 둔다
     "nr_label": "NR",                  # 노이즈 리덕션 노드의 라벨 (일괄 켜기/끄기)
     "grain_label": "GRAIN",            # 그레인 노드의 라벨
     "match_label": "MATCH",            # 채도 LUT 를 넣을 노드의 라벨
