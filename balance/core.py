@@ -886,9 +886,10 @@ class Engine:
             finally:
                 with self.lock:
                     used = {c.get("adj", {}).get("lut", "").split("/")[-1] for c in self.store.cuts.values() if c.get("adj")}
-                    self.job = None
                 if luts.drop_unused_finish(self.lut_root, created, used):
                     self.session.refresh_luts()
+                with self.lock:
+                    self.job = None
                 self._bump()
 
         self.rworker.submit(run)
@@ -1323,9 +1324,11 @@ class Engine:
             finally:
                 with self.lock:
                     used = {finlut.name(self._trim_state(c.get("trim"))["lut"]) for c in self.store.cuts.values() if c.get("trim")}
-                    self.job = None
+                # 값을 찾느라 만든 LUT 를 지운 뒤에 작업이 끝났다고 알린다
                 if luts.drop_unused_finish(self.lut_root, created, used):
                     self.session.refresh_luts()
+                with self.lock:
+                    self.job = None
                 self._bump()
 
         self.rworker.submit(run)
