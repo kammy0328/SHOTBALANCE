@@ -212,7 +212,8 @@ export class Thumbs {
   }
 
   _put(it) {
-    if (this.clip) {
+    // 클리핑 표시는 트윈이 끝난 뒤에만 칠한다 (프레임마다 모든 썸네일을 다시 재면 버튼을 누를 때 끊긴다)
+    if (this.clip && !this.anim.has(it)) {
       if (!it.ov || it.ov.width !== it.out.width || it.ov.height !== it.out.height) it.ov = it.ctx.createImageData(it.out.width, it.out.height);
       paintClip(it.out.data, clipInfo(it.out.data, it.out.width, it.out.height), it.ov.data);
       it.ctx.putImageData(it.ov, 0, 0);
@@ -281,8 +282,8 @@ export class Thumbs {
         it.cur[c] = it.from[c] * Math.pow(it.to[c] / it.from[c], e);
         it.cur[c + 3] = it.from[c + 3] + (it.to[c + 3] - it.from[c + 3]) * e;
       }
+      if (p >= 1) this.anim.delete(it);        // 마지막 프레임은 트윈이 끝난 것으로 그린다 (클리핑 표시)
       this._draw(it, true);
-      if (p >= 1) this.anim.delete(it);
     }
     if (this.anim.size) this.raf = requestAnimationFrame((t) => this._tick(t));
   }

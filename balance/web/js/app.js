@@ -73,7 +73,10 @@ function apply(st) {
   if (ui.filter !== "all" && ui.filter !== "none" && !ui.groups.has(ui.filter)) ui.filter = "all";
   if (ui.filter === "none" && !st.cuts.some((c) => !c.group)) ui.filter = "all";
   // Resolve 에서 재생헤드를 옮겼다: 그 컷을 고른다 (Resolve 로 다시 보내지 않는다)
-  const ph = st.playhead, follow = ph && ui.phSeq != null && ph.seq !== ui.phSeq && ph.id && ui.byId.has(ph.id) && !ui.pop && !ui.menu;
+  // 무언가를 입력 · 끌고 있을 때는 고른 컷을 바꾸지 않는다 (그룹 이름을 쓰다가 패널이 바뀌지 않게)
+  const typing = /^(input|textarea|select)$/i.test((document.activeElement || {}).tagName || "");
+  const ph = st.playhead, follow = ph && ui.phSeq != null && ph.seq !== ui.phSeq && ph.id && ui.byId.has(ph.id) && !ui.pop && !ui.menu
+    && !typing && !ui.dragging;
   if (ph) ui.phSeq = ph.seq;
   if (follow && !(ui.sel.size === 1 && ui.sel.has(ph.id))) {
     const c = ui.byId.get(ph.id);
@@ -1774,8 +1777,9 @@ function wire() {
     e.dataTransfer.setDragImage(ghost, -8, -8);
     setTimeout(() => ghost.remove(), 0);
     for (const id of ui.sel) ui.cards.get(id)?.el.classList.add("is-dragging");
+    ui.dragging = true;                                  // 끄는 동안 훑어보기 · 재생헤드 따라가기를 멈춘다
   });
-  grid.addEventListener("dragend", () => $$(".cut.is-dragging").forEach((x) => x.classList.remove("is-dragging")));
+  grid.addEventListener("dragend", () => { ui.dragging = false; $$(".cut.is-dragging").forEach((x) => x.classList.remove("is-dragging")); });
 
   // 그룹 레일
   const rail = $("#rail-list");

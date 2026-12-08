@@ -1320,3 +1320,29 @@ def test_skin_report_and_fix(eng):
     eng.undo(); eng.undo()
     back = next(x for x in eng.state()["cuts"] if x["key"] == k)
     assert abs(back["intent"]["temp"] - t0) < 1e-6 and abs(back["intent"]["tint"] - n0) < 1e-6
+
+
+def test_skin_fix_converges_when_neighbours_move_too(eng):
+    """컷 경계 잇기 그룹에서 이웃한 두 컷을 함께 맞추면 서로의 기준이 움직인다: 되풀이해서 둘 다 맞아야 한다."""
+    if not any(c["analyzed"] for c in eng.state()["cuts"]):
+        eng.analyze()
+        wait(lambda: eng.job is not None or any(c["analyzed"] for c in eng.state()["cuts"]), 20)
+        wait(lambda: eng.job is None)
+    st = eng.state()
+    gid = max(st["groups"], key=lambda g: sum(1 for c in st["cuts"] if c["group"] == g["id"] and c["skin"]))["id"]
+    eng.update_group(gid, method="edge")
+    wait(lambda: eng.job is None)
+    cuts = [c for c in eng.state()["cuts"] if c["group"] == gid and c["skin"] and not c["locked"]]
+    assert len(cuts) >= 3
+    a, b = cuts[1], cuts[2]
+    eng.intent("cut", keys=[a["key"]], temp=6)
+    eng.intent("cut", keys=[b["key"]], temp=-6)
+    rep = {c["key"]: c["skin"] for c in eng.state()["cuts"]}
+    assert rep[a["key"]]["flag"] and rep[b["key"]]["flag"]
+    eng.skin_fix([a["key"], b["key"]])
+    rep = {c["key"]: c["skin"] for c in eng.state()["cuts"]}
+    assert abs(rep[a["key"]]["temp"]) < 1.0 and abs(rep[b["key"]]["temp"]) < 1.0, (rep[a["key"]], rep[b["key"]])
+    for _ in range(3):
+        eng.undo()
+    eng.update_group(gid, method="level")
+    wait(lambda: eng.job is None)

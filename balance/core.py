@@ -36,6 +36,7 @@ PLAYHEAD_POLL = 0.7        # Resolve 재생헤드를 읽는 간격 (초)
 SKIN_MIN_Q = 0.25          # 피부톤 비교에 쓰는 얼굴의 최소 품질 (매칭과 같은 기준)
 SKIN_FLAG = 2.0            # 같은 인물 피부가 WB 버튼 이만큼 다르면 카드에 표시
 SKIN_MIN_FIX = 0.5         # 이보다 작은 차이는 맞추지 않는다 (얼굴 측정의 흔들림)
+SKIN_PASSES = 6            # 피부톤 맞추기에서 여러 컷을 서로 맞출 때 되풀이하는 횟수
 
 
 class Worker(threading.Thread):
@@ -2327,12 +2328,14 @@ class Engine:
         return ((lg[0] - lg[2]) / (2 * k_), ((lg[0] + lg[2]) / 2 - lg[1]) / (1.5 * k_),
                 float(np.log2(max(float(lin @ EXPOSURE_W.astype(np.float64)), 1e-9))))
 
-    def _skin_report(self) -> dict[str, dict]:
+    def _skin_report(self, gids: set | None = None) -> dict[str, dict]:
         """그룹 안에서 같은 인물의 피부가 다른 컷과 얼마나 다른지 (컷 키 → 보고).
         전체를 같게: 기준 컷에 그 인물이 있으면 기준 컷과, 없으면 다른 컷들의 중앙값과.
         컷 경계 잇기: 그 인물이 나오는 바로 앞 · 뒤 컷과 (조명이 계속 변하는 그룹이라 멀리 있는 컷과 비교하지 않는다)."""
         out: dict[str, dict] = {}
         for gid, g in self.store.groups.items():
+            if gids is not None and gid not in gids:
+                continue
             keys = self._group_keys(gid)
             rows: dict[str, dict] = {}
             for k in keys:
@@ -2390,11 +2393,23 @@ class Engine:
                 self._toast("맞출 피부톤 차이가 없습니다 (같은 그룹에 같은 인물이 나오는 컷이 있어야 합니다)")
                 return
             self._push_undo()
-            for k, r in todo:
-                it = self.store.cuts[k]["intent"]
-                sat = max(float(self.total(k)["sat"]), 0.3)          # 채도 뒤에서 잰 차이라 채도만큼 나눠야 그만큼 움직인다
-                it["temp"] = round(float(np.clip(it["temp"] - r["temp"] / sat, -40, 40)), 2)
-                it["tint"] = round(float(np.clip(it["tint"] - r["tint"] / sat, -40, 40)), 2)
+            # 한 번에 여러 컷을 맞추면 서로의 기준이 같이 움직인다 (중앙값 · 앞뒤 컷 비교). 타임라인 순서로 한 컷씩
+            # 맞추고 보고를 다시 만드는 것을 몇 번 되풀이한다 (가우스-자이델). 기준 컷과 비교하는 컷은 한 번에 끝난다
+            order = sorted({k for k, _ in todo}, key=self._order)
+            gids = {self.store.cuts[k].get("group") for k in order}
+            for _ in range(SKIN_PASSES):
+                moved = 0.0
+                for k in order:
+                    r = self._skin_report(gids).get(k)
+                    if r is None or max(abs(r["temp"]), abs(r["tint"])) < 0.05:
+                        continue
+                    it = self.store.cuts[k]["intent"]
+                    sat = max(float(self.total(k)["sat"]), 0.3)      # 채도 뒤에서 잰 차이라 채도만큼 나눠야 그만큼 움직인다
+                    it["temp"] = round(float(np.clip(it["temp"] - r["temp"] / sat, -40, 40)), 2)
+                    it["tint"] = round(float(np.clip(it["tint"] - r["tint"] / sat, -40, 40)), 2)
+                    moved = max(moved, abs(r["temp"]), abs(r["tint"]))
+                if moved < SKIN_MIN_FIX:
+                    break
             n = len(todo)
         self._toast(f"{n}컷의 피부톤을 같은 인물의 다른 컷에 맞췄습니다")
         self._bump()
