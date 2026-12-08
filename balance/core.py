@@ -639,10 +639,23 @@ class Engine:
         self.rworker.submit(run)
 
     # ========================================================= NR 노드
-    def _nr_index(self, cut: dict) -> list[int]:
-        """라벨이 NR 라벨로 시작하는 노드 번호 (NR, NR 2, nr_neat …)."""
-        want = self.store.settings["nr_label"].strip().lower()
-        return [i + 1 for i, lb in enumerate(cut.get("labels") or []) if lb.startswith(want)]
+    def _nr_index(self, cut: dict, live: bool = False) -> list[int]:
+        """라벨이 NR 라벨로 시작하는 노드 번호 (NR, NR 2, nr_neat …). live 면 지금 Resolve 의 노드에서 (켜고 끌 때)."""
+        return self._live_idx(cut, self.store.settings["nr_label"], prefix=True, live=live)
+
+    def _live_idx(self, cut: dict, label: str, prefix: bool = True, live: bool = True) -> list[int]:
+        """라벨로 노드 번호를 찾는다. live 면 Resolve 에서 지금 라벨을 읽는다: 스캔한 뒤에 노드를 넣거나 빼도
+        엉뚱한 노드를 켜고 끄지 않게. 읽지 못하면 스캔해 둔 라벨로."""
+        want = label.strip().lower()
+        labels = None
+        if live and self.session is not None:
+            try:
+                labels = self.session.node_labels(cut["id"])
+            except Exception:  # noqa: BLE001
+                labels = None
+        if labels is None:
+            labels = cut.get("labels") or []
+        return [i + 1 for i, lb in enumerate(labels) if (lb.startswith(want) if prefix else lb == want)]
 
     def _nr_state(self, key: str) -> bool:
         """ShotBalance 가 마지막으로 정한 NR 상태. 정한 적이 없으면 켜져 있다고 본다 (Resolve 의 노드는 기본으로 켜져 있다).
@@ -653,7 +666,7 @@ class Engine:
     @contextmanager
     def _nr_paused(self, cut: dict, force: bool = False):
         """스틸을 뽑는 동안 NR 노드를 잠깐 끈다 (Neat Video 는 프레임마다 렌더가 오래 걸린다). 끝나면 원래대로."""
-        idx = self._nr_index(cut) if (force or self.store.settings.get("nr_off_stills", True)) else []
+        idx = self._nr_index(cut, live=True) if (force or self.store.settings.get("nr_off_stills", True)) else []
         if not idx or not self._nr_state(cut["key"]):
             yield
             return
@@ -757,7 +770,7 @@ class Engine:
         created: set[str] = set()
 
         def idx_of(c, pre):
-            return [i + 1 for i, lb in enumerate(c.get("labels") or []) if lb.startswith(pre)]
+            return self._live_idx(c, pre, prefix=pre != trim)
 
         def set_lut(c, rel) -> bool:
             if self.session.write_lut(c["id"], label, rel):
@@ -1545,6 +1558,8 @@ class Engine:
             rows = []
             try:
                 self.session.open_color_page()
+                # 노드 번호는 지금 Resolve 에서 다시 읽는다 (스캔한 뒤에 노드를 넣거나 뺐을 수 있다)
+                cuts[:] = [(c, self._live_idx(c, label) or idx) for c, idx in cuts]
                 # 1) 그레인을 모두 끄고 컷마다 원래 노이즈를 잰다
                 for c, idx in cuts:
                     if self.job["cancel"]:
@@ -1614,12 +1629,13 @@ class Engine:
                 for c in self.cuts:
                     if ids is not None and c["id"] not in ids:
                         continue
-                    idx = [i + 1 for i, lb in enumerate(c.get("labels") or []) if lb.startswith(gl)]
+                    idx = self._live_idx(c, gl)
                     if not idx:
                         missing += 1
                         continue
                     level = (self.store.cuts.get(c["key"]) or {}).get("grain")
-                    ok = [self.session.set_node_enabled(c["id"], i, bool(enabled) and (not level or n == int(level)))
+                    pick = int(level) if level else 1               # 고른 단계가 없으면 첫 번째(가장 약한) 것만
+                    ok = [self.session.set_node_enabled(c["id"], i, bool(enabled) and n == pick)
                           for n, i in enumerate(idx, 1)]
                     if all(ok):
                         done += 1
@@ -2337,6 +2353,52 @@ class Engine:
         self._toast(f"{cb['index']:02d}번 컷의 {what} {len(keys)}컷에 붙여 넣었습니다"
                     + (" (붙인 컷은 잠겼습니다. 잠금을 풀면 자동값으로 돌아갑니다)" if mode == "result" and {"exposure", "sat"} & set(parts) else ""), "ok")
 
+    def _trim_enc(self, cut: dict) -> str:
+        """TRIM 노드가 화면 신호(d, 출력 변환 · LOOK 뒤)에 있는지 로그(i)에 있는지: 설정 → 노드 순서 → 지난 다듬기 → 화면 신호."""
+        sp = self.store.settings.get("trim_space", "auto")
+        if sp in ("display", "log"):
+            return "d" if sp == "display" else "i"
+        m = self._cm(cut)
+        t = self._live_idx(cut, self.store.settings["trim_label"], prefix=False, live=False)
+        if m["manual"] and m["odt"] and t:
+            return "d" if t[0] > m["odt"] else "i"
+        look = self._live_idx(cut, self.store.settings["look_label"], live=False)
+        if look and t:
+            return "d" if t[0] > look[0] else "i"
+        return (self.last_finish or {}).get("enc") or "d"
+
+    def trim_black(self, keys, delta: float) -> None:
+        """TRIM 노드의 블랙 레벨을 손으로 올리고 내린다 (어두운 쪽에만 걸리는 곡선. 미드톤은 그대로).
+        delta: 화면 신호에서의 양 (0.0025 = 0.25%). 컷마다 지금 값에 더한다 (그룹 전체면 모든 컷에 같은 양)."""
+        from .color import finlut
+        with self.lock:
+            if self.store is None or not keys:
+                return
+            label = self.store.settings["trim_label"].strip().lower()
+            ks = [k for k in keys if k in self.by_key and any(label in (c.get("labels") or []) for c in self.by_key[k])]
+            if not ks:
+                self._toast(f"라벨이 {self.store.settings['trim_label']} 인 노드가 있는 컷이 없습니다", "warn")
+                return
+            self._push_undo()
+            capped = 0
+            for k in ks:
+                c = self.store.cut(k)
+                st = self._trim_state(c.get("trim"))
+                if finlut.is_identity(st["lut"]) and not c.get("trim"):
+                    st["lut"] = finlut.empty(self._trim_enc(self.by_key[k][0]))
+                # 화면 신호(d)에서는 lift 한 단계 = LIFT_STEP. 로그(i)에서는 블랙 근처의 화면 변화가 대략 4배 작다
+                step = finlut.LIFT_STEP * (1.0 if st["lut"]["enc"] == "d" else 0.25)
+                n = int(round(delta / step))
+                new = [v + n for v in st["lut"]["lift"]]
+                if any(abs(v) > finlut.LIFT_MAX for v in new):
+                    capped += 1
+                st["lut"] = finlut.norm({**st["lut"], "lift": new})
+                c["trim"] = None if finlut.is_identity(st["lut"]) and st["slope"] == 1.0 and not any(st["offset"]) else st
+        self._bump()
+        self._sync_nodes(ks, ["trim"])
+        if capped:
+            self._toast(f"{capped}컷은 블랙을 더 옮길 수 없습니다 (범위 끝)", "warn")
+
     def reset_cuts(self, keys=None, level: str = "values") -> None:
         """초기화. keys 가 없으면 타임라인 전체.
         level: values = 보정값만 (손으로 바꾼 값 · 잠금 · 붙여넣은 값 · 마지막 다듬기(TRIM) · 암부 디테일(ADJ)). 그룹과 자동 매칭은 그대로.
@@ -2418,11 +2480,10 @@ class Engine:
                             self.session.write_lut(cut["id"], st["adj_label"], rel)
                     if "nodes" in parts:
                         if c.get("nr") is not None:
-                            for i in self._nr_index(cut):
+                            for i in self._nr_index(cut, live=True):
                                 self.session.set_node_enabled(cut["id"], i, bool(c["nr"]))
                         if c.get("grain") is not None:
-                            gl = st["grain_label"].strip().lower()
-                            idx = [i + 1 for i, lb in enumerate(labels) if lb.startswith(gl)]
+                            idx = self._live_idx(cut, st["grain_label"])
                             for n, i in enumerate(idx, 1):
                                 self.session.set_node_enabled(cut["id"], i, n == int(c["grain"]))
             self._bump(save=False)
@@ -2575,6 +2636,8 @@ class Engine:
                     "cm": (lambda m: m if m["manual"] else None)(self._cm(cut)),
                     "camera": spaces.from_camera(cut.get("meta"))[1] or None,
                     "adj": c.get("adj"),
+                    "trim_black": (lambda t: round(float(np.mean(t["lut"]["lift"])) * 0.0005 * (1.0 if t["lut"]["enc"] == "d" else 0.25), 5)
+                                   )(self._trim_state(c.get("trim"))) if c.get("trim") else 0.0,
                     "trim": c.get("trim"),
                     "has_nr": bool(self._nr_index(cut)),
                     "nr_on": self._nr_state(k) if self._nr_index(cut) else None,

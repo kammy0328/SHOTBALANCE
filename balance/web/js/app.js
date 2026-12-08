@@ -1139,7 +1139,27 @@ function adjKeys() {
   let cuts = m === "group" ? ui.st.cuts.filter((c) => c.group === activeGroup().id) : m === "cut" ? selCuts() : [];
   return [...new Set(cuts.filter((c) => c.has_adj).map((c) => c.key))];
 }
+function tbKeys() {
+  const m = mode();
+  const cuts = m === "group" ? ui.st.cuts.filter((c) => c.group === activeGroup().id) : m === "cut" ? selCuts() : [];
+  return [...new Set(cuts.filter((c) => c.has_trim).map((c) => c.key))];
+}
+function renderTb() {
+  const st = ui.st, sec = $("#m-tb");
+  if (!sec) return;
+  const m = mode();
+  sec.hidden = !st.cuts.some((c) => c.has_trim) || m === "none";
+  if (sec.hidden) return;
+  const keys = tbKeys(), cuts = st.cuts.filter((c) => keys.includes(c.key));
+  $("#tb-scope").textContent = m === "group" ? `그룹 ${keys.length}컷` : keys.length > 1 ? `${keys.length}컷` : "";
+  const vs = cuts.map((c) => c.trim_black || 0), same = vs.length && Math.max(...vs) - Math.min(...vs) < 1e-5;
+  $("#tb-val").textContent = !vs.length ? "–" : same ? `${vs[0] >= 0 ? "+" : "−"}${Math.abs(vs[0] * 100).toFixed(2)}%` : "컷마다 다름";
+  $$("#m-tb [data-tb]").forEach((b) => { b.disabled = !keys.length || !!st.job; });
+  $("#tb-note").textContent = !keys.length ? `고른 컷에 ${st.settings.trim_label} 노드가 없습니다`
+    : `어두운 쪽만 움직이고 미드톤은 그대로입니다. ${m === "group" ? "그룹의 모든 컷에 같은 양을 더합니다" : "고른 컷에 더합니다"}`;
+}
 function renderAdj() {
+  renderTb();
   const st = ui.st, sec = $("#m-adj");
   if (!sec) return;
   const any = st.cuts.some((c) => c.has_adj), m = mode();
@@ -1660,6 +1680,8 @@ function wire() {
     const anyOn = pool.some((c) => (which === "nr" ? c.nr_on : c.grain_on));
     act("nodes", { which, on: !anyOn, keys: keys.length ? keys : null });
   }));
+  // TRIM 블랙 레벨: 컷 · 그룹 단위로
+  $$("#m-tb [data-tb]").forEach((b) => hold(b, () => { const keys = tbKeys(); if (keys.length) act("trim/black", { keys, delta: +b.dataset.tb }); }));
   // 암부 디테일: 컷 · 그룹 단위로 바로
   $$("#m-adj [data-adj]").forEach((b) => b.addEventListener("click", () => {
     const keys = adjKeys();

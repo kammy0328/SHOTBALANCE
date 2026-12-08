@@ -400,6 +400,13 @@ class ResolveSession:
         frame = min(max(frame, start), start + dur - 1)
         return bool(_call(self._timeline, "SetCurrentTimecode", frames_to_tc(frame, self._fps, self._drop), default=False))
 
+    def node_labels(self, cut_id: str) -> list[str] | None:
+        """지금 Resolve 에 있는 노드 라벨 (소문자). 스캔한 뒤에 노드를 넣거나 빼도 맞는 번호를 쓰려고."""
+        item = self._items.get(cut_id)
+        if item is None:
+            return None
+        return [lb.strip().lower() for lb in self._node_labels(item)]
+
     def set_node_enabled(self, cut_id: str, index: int, enabled: bool) -> bool:
         item = self._items.get(cut_id)
         graph = _call(item, "GetNodeGraph", default=None) if item is not None else None

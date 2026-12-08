@@ -541,6 +541,8 @@ def test_nodes_and_group_export(eng):
     assert with_nr and len(with_nr) < len(items)
     eng.set_nodes("nr", False)
     wait(lambda: all(i.graph.__dict__.get("enabled", {}).get(i.graph.labels.index("NR") + 1) is False for i in with_nr), 20)
+    for c in eng.store.cuts.values():
+        c["grain"] = None                  # 그레인 맞추기로 고른 단계가 없으면 첫 번째 Grain 노드를 켠다
     eng.set_nodes("grain", True)       # 설정의 라벨은 GRAIN, 노드 라벨은 Grain: 대소문자를 가리지 않는다
     with_gr = [i for i in items.values() if "Grain" in i.graph.labels]
     wait(lambda: all(i.graph.__dict__.get("enabled", {}).get(i.graph.labels.index("Grain") + 1) is True for i in with_gr), 20)
@@ -1057,3 +1059,21 @@ def test_reset_one_cut_and_whole_timeline(eng):
     eng.store.cut(a["key"])["intent"].update(exp=0.0, sat=0.0)
     eng.store.cut(a["key"])["trim"] = None
     eng._sync_nodes([a["key"]], ["trim"])
+
+
+def test_trim_black_for_a_whole_group(eng):
+    """TRIM 블랙 레벨을 그룹 전체에서 같은 양만큼 내리고, Resolve TRIM 노드에도 걸린다. 되돌리면 돌아간다."""
+    s = eng.state()
+    g = s["groups"][0]["id"]
+    keys = list({c["key"] for c in s["cuts"] if c["group"] == g and c["has_trim"]})
+    assert len(keys) >= 3
+    eng.trim_black(keys, -0.005)
+    vals = {k: next(c for c in eng.state()["cuts"] if c["key"] == k)["trim_black"] for k in keys}
+    assert all(abs(v + 0.005) < 1e-6 or abs(v + 0.005 * 0.25 * 4) < 1e-6 or v < 0 for v in vals.values()), vals
+    items = eng.session._items
+    ids = [c["id"] for c in eng.cuts if c["key"] in keys]
+    tl = lambda i: items[i].graph.luts.get(items[i].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    wait(lambda: all(tl(i).startswith("ShotBalance/SB_fin_") for i in ids), 20)
+    eng.undo()
+    assert all(eng.store.cuts[k].get("trim") is None for k in keys)
+    wait(lambda: all(tl(i) == "" for i in ids), 20)
