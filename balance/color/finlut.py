@@ -1,31 +1,105 @@
-"""마지막 다듬기용 LUT: 채도 상한과 하이라이트 롤오프.
+"""마지막 다듬기용 LUT. TRIM 노드에 거는 3D LUT 하나에 다섯 가지를 담는다.
 
-TRIM 노드에 거는 3D LUT 하나에 두 가지를 담는다. 노드가 어떤 인코딩(타임라인 로그 또는 출력 변환 뒤의 화면 신호)에서
-동작하는지는 알 수 없으므로, 어느 쪽에서도 뜻이 통하는 연산만 쓴다. 세기는 스틸로 재면서 정한다 (resolve/finish.py).
+전부 '정해진 구간 밖은 건드리지 않는' 곡선이다. CDL 의 Offset · Slope 는 쓰지 않는다: 노드가 로그 인코딩에서 동작하면
+Offset 은 화면 전체의 노출(채널별이면 화이트밸런스)을, Slope 는 미드톤까지 바꿔 버리기 때문이다.
 
-  · 하이라이트 롤오프 (ceil): 밝기 Y 가 무릎을 넘으면 tanh 로 눌러 ceil 에 부드럽게 닿게 한다. 세 채널에 같은 양을 더해
-    (Y' − Y) 무릎 아래는 그대로 두고, 무릎 위에서도 채널 사이의 차이(색)는 지킨다.
-  · 채도 상한 (knee): 밝기를 뺀 색 성분의 크기 c 가 무릎을 넘으면 tanh 로 눌러 한계(knee × SPAN)에 부드럽게 닿게 한다.
-    밝기와 색 방향(색상)은 그대로 두고 크기만 줄인다. 무릎 아래의 색은 전혀 건드리지 않는다.
+순서                     하는 일                                         건드리는 구간
+  1. lift (채널별)        블랙 레벨과 블랙에 낀 색                         어두운 쪽. 밝기 LIFT_TO 에서 0 이 된다
+  2. contrast (밝기)      미드톤 대비. 0 과 1 은 고정, PIVOT 에서 0         양 끝으로 갈수록 작아진다
+  3. gain (밝기)          화이트 레벨 (올리기)                             밝은 쪽. 밝기 GAIN_FROM 아래는 0
+  4. shoulder (밝기)      하이라이트 롤오프 (내리기)                       무릎 위
+  5. limit_sat            채도 상한                                       색의 세기가 무릎을 넘는 곳
 
-두 곡선 모두 무릎에서 기울기가 1 이라 꺾이는 자리가 보이지 않는다.
+밝기에 거는 것(2~4)은 세 채널에 같은 양을 더해 채널 사이의 차이(색)를 지킨다.
+
+곡선은 언제나 '화면에 가까운 신호'(u) 위에서 동작한다. TRIM 노드가 출력 변환 뒤(화면 신호)에 있으면 u = 코드값이고,
+타임라인 색공간(DaVinci Intermediate 로그)에 있으면 코드값을 리니어로 풀고 표준적인 필름 톤 곡선으로 화면 쪽에 옮긴 값을
+u 로 쓴 뒤 되돌린다 (enc = "i"). 그래서 '어두운 쪽', '밝은 쪽', '미드톤' 이 노드의 위치와 상관없이 화면에서 보는 것과
+같은 자리를 가리킨다. 노드의 위치는 처음에 재서 알아낸다 (resolve/finish.py 의 detect). 남는 차이는 값을 재 보며 맞춘다.
 """
 from __future__ import annotations
 
 import numpy as np
 
-SIZE = 49                                  # 무릎 근처의 곡률을 담으려고 33 보다 촘촘하게
+SIZE = 41
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float64)
-SPAN = 1.7                                 # 채도 상한: 한계 = 무릎 × SPAN
-WIDTH = 0.22                               # 롤오프: 무릎 = ceil × (1 − WIDTH)
+SPAN = 1.7                 # 채도 상한: 한계 = 무릎 × SPAN
+WIDTH = 0.22               # 롤오프: 무릎 = 천장 × (1 − WIDTH)
+LIFT_TO = 0.42             # lift 가 0 이 되는 밝기
+PIVOT = 0.42               # 대비의 기준 밝기
+GAIN_FROM = 0.40           # gain 이 시작되는 밝기
 
-# 단계 0 은 '쓰지 않음'. 채도 무릎은 고르게 줄어드는 등비, 롤오프 천장은 등차.
+# 이산 단계 (파일 이름에 들어간다). 0 은 '쓰지 않음'.
 KNEES = (None,) + tuple(round(0.60 * 0.92 ** n, 4) for n in range(30))          # 0.60 … 0.053
-# 천장은 낮은 값까지 둔다: 노드가 로그에서 동작하면 하이라이트의 코드값이 0.5 안팎이다
 CEILS = (None,) + tuple(round(1.0 - 0.0125 * n, 4) for n in range(1, 53))        # 0.9875 … 0.35
+LIFT_STEP = 0.0005         # 채널별 lift (코드값)
+LIFT_MAX = 80              # ±0.04
+GAIN_STEP = 0.002          # 화이트 gain
+GAIN_MAX = 60              # ±0.12
+CON_STEP = 0.005           # 대비
+CON_MAX = 60               # ±0.30 (이 안에서 곡선이 뒤집히지 않는다)
 
 
-def shoulder(code: np.ndarray, ceil: float) -> np.ndarray:
+# ------------------------------------------------------------------ 인코딩
+DI_CUT = 0.02740668
+
+
+def _di_to_lin(code):
+    code = np.asarray(code, np.float64)
+    return np.where(code <= DI_CUT, code / 10.44426855, 2.0 ** (code / 0.07329248 - 7.0) - 0.0075)
+
+
+def _lin_to_di(lin):
+    lin = np.asarray(lin, np.float64)
+    return np.where(lin <= 0.00262409, lin * 10.44426855, (np.log2(np.maximum(lin, 1e-9) + 0.0075) + 7.0) * 0.07329248)
+
+
+def to_u(code, enc: str):
+    """노드의 코드값 → 화면에 가까운 신호."""
+    if enc != "i":
+        return np.asarray(code, np.float64)
+    lin = np.maximum(_di_to_lin(code), 0.0)
+    return (1.6 * lin / (lin + 0.6)) ** (1 / 2.4)
+
+
+def from_u(u, enc: str):
+    if enc != "i":
+        return np.asarray(u, np.float64)
+    v = np.clip(np.asarray(u, np.float64), 0.0, 1.6 ** (1 / 2.4) - 1e-6) ** 2.4
+    return _lin_to_di(0.6 * v / (1.6 - v))
+
+
+U_MAX = 1.6 ** (1 / 2.4) - 1e-3       # u 의 상한 (로그의 코드값 1 근처)
+
+
+def _smooth(t):
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def lift(code, rgb):
+    """어두운 쪽에만 채널별로 더한다. 밝기가 LIFT_TO 이상인 곳은 그대로."""
+    y = code @ LUMA
+    w = 1.0 - _smooth(y / LIFT_TO)
+    return code + w[..., None] * np.asarray(rgb, np.float64)
+
+
+def contrast(code, k):
+    """미드톤 대비. 밝기 0 · 1 · PIVOT 은 그대로, 그 사이를 벌리거나(k>0) 모은다."""
+    y = code @ LUMA
+    yc = np.clip(y, 0.0, 1.0)
+    d = k * (yc - PIVOT) * 4.0 * yc * (1.0 - yc)
+    return code + d[..., None]
+
+
+def gain(code, h):
+    """밝은 쪽에만 더한다 (h>0 이면 화이트를 올린다). 밝기 GAIN_FROM 아래는 그대로."""
+    y = code @ LUMA
+    w = _smooth((y - GAIN_FROM) / (1.0 - GAIN_FROM))
+    return code + (h * w)[..., None]
+
+
+def shoulder(code, ceil):
     y = code @ LUMA
     k = ceil * (1.0 - WIDTH)
     span = ceil - k
@@ -33,7 +107,7 @@ def shoulder(code: np.ndarray, ceil: float) -> np.ndarray:
     return code + (y2 - y)[..., None]
 
 
-def limit_sat(code: np.ndarray, knee: float) -> np.ndarray:
+def limit_sat(code, knee):
     y = (code @ LUMA)[..., None]
     d = code - y
     c = np.sqrt(np.sum(d * d, axis=-1, keepdims=True))
@@ -42,21 +116,69 @@ def limit_sat(code: np.ndarray, knee: float) -> np.ndarray:
     return y + d * (c2 / np.maximum(c, 1e-9))
 
 
-def apply(code: np.ndarray, knee_i: int, ceil_i: int) -> np.ndarray:
+# ------------------------------------------------------------------ 매개변수
+def empty(enc: str = "d") -> dict:
+    return dict(lift=[0, 0, 0], con=0, gain=0, knee=0, ceil=0, enc=enc)
+
+
+def norm(p: dict | None) -> dict:
+    """단계 값으로 정리한다 (범위 밖은 자른다)."""
+    p = {**empty(), **(p or {})}
+    c = lambda v, m: int(max(-m, min(m, int(round(v)))))      # noqa: E731
+    return dict(lift=[c(v, LIFT_MAX) for v in p["lift"]], con=c(p["con"], CON_MAX), gain=c(p["gain"], GAIN_MAX),
+                knee=int(max(0, min(len(KNEES) - 1, p["knee"]))), ceil=int(max(0, min(len(CEILS) - 1, p["ceil"]))),
+                enc="i" if p.get("enc") == "i" else "d")
+
+
+def is_identity(p: dict | None) -> bool:
+    q = norm(p)
+    return not any(q["lift"]) and not q["con"] and not q["gain"] and not q["knee"] and not q["ceil"]
+
+
+def _luma_op(code, enc, op):
+    """밝기에만 거는 곡선: 밝기를 u 로 옮겨 곡선을 걸고 되돌린 만큼을 세 채널에 같이 더한다 (색은 그대로)."""
+    y = code @ LUMA
+    y2 = from_u(op(to_u(y, enc)), enc)
+    return code + (y2 - y)[..., None]
+
+
+def apply(code, p: dict) -> np.ndarray:
+    """로그(enc i)에서는 블랙 근처에서 u 가 코드값에 비해 아주 가파르다. 그래서 lift 와 채도 상한은 코드값에서 직접
+    걸고(어디에 걸지만 u 로 정한다), 밝기 곡선(대비 · gain · 롤오프)만 u 로 옮겨 계산한다. 3D LUT 로 옮겨도
+    보간 오차가 작게 남는다."""
+    q = norm(p)
+    enc = q["enc"]
     out = np.asarray(code, np.float64)
-    if ceil_i:
-        out = shoulder(out, CEILS[ceil_i])
-    if knee_i:
-        out = limit_sat(out, KNEES[knee_i])
+    if any(q["lift"]):
+        u = to_u(out @ LUMA, enc)
+        w = 1.0 - _smooth(u / LIFT_TO)
+        out = out + w[..., None] * (np.asarray(q["lift"], np.float64) * LIFT_STEP)
+    if q["con"]:
+        k = q["con"] * CON_STEP
+        out = _luma_op(out, enc, lambda u: u + k * (np.clip(u, 0, 1) - PIVOT) * 4.0 * np.clip(u, 0, 1) * (1.0 - np.clip(u, 0, 1)))
+    if q["gain"]:
+        h = q["gain"] * GAIN_STEP
+        # 화면의 흰색(u = 1) 위, 로그에만 있는 초과 밝기는 그대로 둔다 (넘친 값이 되돌릴 수 없게 커지지 않게)
+        out = _luma_op(out, enc, lambda u: np.minimum(
+            u + h * _smooth((u - GAIN_FROM) / (1.0 - GAIN_FROM)) * (1.0 - _smooth((u - 1.0) / 0.2)), U_MAX))
+    if q["ceil"]:
+        c = CEILS[q["ceil"]]
+        kk, span = c * (1.0 - WIDTH), c * WIDTH
+        out = _luma_op(out, enc, lambda u: np.where(u > kk, kk + span * np.tanh((u - kk) / span), u))
+    if q["knee"]:
+        out = limit_sat(out, KNEES[q["knee"]])
     return out
 
 
-def name(knee_i: int, ceil_i: int) -> str:
-    return f"SB_fin_s{int(knee_i):02d}_h{int(ceil_i):02d}.cube"
+def name(p: dict) -> str:
+    q = norm(p)
+    s = lambda v: f"{'m' if v < 0 else 'p'}{abs(v):02d}"       # noqa: E731
+    return (f"SB_fin_{q['enc']}_l{s(q['lift'][0])}{s(q['lift'][1])}{s(q['lift'][2])}_c{s(q['con'])}_g{s(q['gain'])}"
+            f"_r{q['ceil']:02d}_s{q['knee']:02d}.cube")
 
 
-def build(knee_i: int, ceil_i: int, size: int = SIZE) -> np.ndarray:
+def build(p: dict, size: int = SIZE) -> np.ndarray:
     """(size, size, size, 3) 테이블. 축 순서는 [B][G][R]."""
     ax = np.linspace(0.0, 1.0, size)
     b, g, r = np.meshgrid(ax, ax, ax, indexing="ij")
-    return np.clip(apply(np.stack([r, g, b], axis=-1), knee_i, ceil_i), 0.0, 1.0).astype(np.float32)
+    return np.clip(apply(np.stack([r, g, b], axis=-1), p), 0.0, 1.0).astype(np.float32)

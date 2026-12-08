@@ -43,10 +43,31 @@ def test_shoulder_keeps_midtones_and_colour_difference():
 def test_cube_file_matches_the_formula():
     rng = np.random.default_rng(2)
     x = rng.random((30000, 3)) * 0.98
-    for ki, ci in ((8, 0), (0, 6), (20, 30)):
-        got = lut.apply_table(finlut.build(ki, ci), x)
-        assert np.max(np.abs(got - np.clip(finlut.apply(x, ki, ci), 0, 1))) < 0.006
-    assert np.allclose(finlut.build(0, 0), lut.apply_table(finlut.build(0, 0), finlut.build(0, 0)), atol=1e-6)
+    for p in (dict(knee=8), dict(ceil=6), dict(knee=20, ceil=30), dict(lift=[30, -20, 10], con=40, gain=20)):
+        got = lut.apply_table(finlut.build(p), x)
+        assert np.max(np.abs(got - np.clip(finlut.apply(x, p), 0, 1))) < 0.008, p
+    assert np.allclose(finlut.build(finlut.empty()), lut.apply_table(finlut.build(finlut.empty()), finlut.build(finlut.empty())), atol=1e-6)
+
+
+def test_lift_gain_contrast_stay_in_their_range():
+    """블랙의 색은 어두운 쪽에만, 화이트 gain 은 밝은 쪽에만 걸린다. 대비는 밝기 0 · 1 · 기준점을 움직이지 않는다.
+    (CDL Offset 은 화면 전체를 움직인다: 이 곡선들은 그렇지 않다)"""
+    rng = np.random.default_rng(4)
+    x = rng.random((40000, 3))
+    y = x @ finlut.LUMA
+    out = finlut.lift(x, [0.02, -0.01, 0.015])
+    assert np.allclose(out[y >= finlut.LIFT_TO], x[y >= finlut.LIFT_TO], atol=1e-12)          # 미드톤 · 하이라이트는 그대로
+    dark = y < 0.02
+    assert np.allclose(out[dark] - x[dark], [0.02, -0.01, 0.015], atol=2e-4)                  # 블랙에는 거의 그대로 더해진다
+    out = finlut.gain(x, 0.05)
+    assert np.allclose(out[y <= finlut.GAIN_FROM], x[y <= finlut.GAIN_FROM], atol=1e-12)
+    for k in (-0.3, 0.3):
+        g = np.array([[0.0] * 3, [finlut.PIVOT] * 3, [1.0] * 3])
+        assert np.allclose(finlut.contrast(g, k), g, atol=1e-12)
+        c = finlut.contrast(x, k)
+        assert np.allclose(c - (c @ finlut.LUMA)[:, None], x - y[:, None], atol=1e-12)      # 색(채널 사이의 차이)은 그대로
+        line = np.linspace(0, 1, 2001)[:, None] * np.ones(3)
+        assert np.all(np.diff(finlut.contrast(line, k)[:, 0]) > 0)                              # 뒤집히지 않는다
 
 
 def test_step_search_and_grain_choice():

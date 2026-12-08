@@ -50,19 +50,19 @@ def ensure(root: Path, sat: float, density: float) -> tuple[str, bool]:
     return rel, True
 
 
-def ensure_finish(root: Path, knee_i: int, ceil_i: int, created: set | None = None) -> str:
-    """마지막 다듬기 LUT (채도 상한 · 하이라이트 롤오프) 를 만들고 SetLUT 에 넘길 상대 경로를 돌려준다. 둘 다 0 이면 빈 문자열.
-    이번에 새로 만든 파일은 created 에 적는다 (단계를 찾느라 만들었다가 쓰지 않게 된 것을 지울 수 있게)."""
+def ensure_finish(root: Path, params: dict, created: set | None = None) -> str:
+    """마지막 다듬기 LUT 를 만들고 SetLUT 에 넘길 상대 경로를 돌려준다. 아무것도 하지 않는 값이면 빈 문자열.
+    이번에 새로 만든 파일은 created 에 적는다 (값을 찾느라 만들었다가 쓰지 않게 된 것을 지울 수 있게)."""
     from ..color import finlut
-    if not knee_i and not ceil_i:
+    if finlut.is_identity(params):
         return ""
-    fname = finlut.name(knee_i, ceil_i)
+    fname = finlut.name(params)
     path = root / SUBDIR / fname
     if not (path.is_file() and path.stat().st_size > 1000):
         if created is not None:
             created.add(fname)
         path.parent.mkdir(parents=True, exist_ok=True)
-        text = lut.cube_text(finlut.build(knee_i, ceil_i), f"ShotBalance finish sat-knee {knee_i} highlight {ceil_i}")
+        text = lut.cube_text(finlut.build(params), f"ShotBalance finish {fname[7:-5]}")
         tmp = path.with_suffix(".tmp")
         tmp.write_text(text, encoding="ascii")
         os.replace(tmp, path)
@@ -70,7 +70,7 @@ def ensure_finish(root: Path, knee_i: int, ceil_i: int, created: set | None = No
 
 
 def drop_unused_finish(root: Path, created: set, keep: set) -> int:
-    """이번에 만든 마지막 다듬기 LUT 가운데 어느 컷에도 걸리지 않은 것을 지운다 (한 파일이 3MB 쯤이다).
+    """이번에 만든 마지막 다듬기 LUT 가운데 어느 컷에도 걸리지 않은 것을 지운다 (한 파일이 2MB 쯤이다).
     전부터 있던 파일은 다른 프로젝트가 쓰고 있을 수 있으므로 건드리지 않는다."""
     n = 0
     for fname in created - keep:

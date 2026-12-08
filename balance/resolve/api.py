@@ -371,6 +371,18 @@ class ResolveSession:
         frame = min(max(start + dur // 2 + int(offset), start), start + dur - 1)
         return bool(_call(self._timeline, "SetCurrentTimecode", frames_to_tc(frame, self._fps, self._drop), default=False))
 
+    def goto_pos(self, cut_id: str, frame_in_cut: int) -> bool:
+        """재생헤드를 컷의 처음에서 frame_in_cut 프레임 떨어진 곳으로 (음수면 끝에서). 컷 안으로 자른다."""
+        item = self._items.get(cut_id)
+        if item is None or self._timeline is None:
+            return False
+        start = int(_call(item, "GetStart", default=0))
+        dur = int(_call(item, "GetDuration", default=1) or 1)
+        f = int(frame_in_cut)
+        frame = start + (f if f >= 0 else dur + f)
+        frame = min(max(frame, start), start + dur - 1)
+        return bool(_call(self._timeline, "SetCurrentTimecode", frames_to_tc(frame, self._fps, self._drop), default=False))
+
     def set_node_enabled(self, cut_id: str, index: int, enabled: bool) -> bool:
         item = self._items.get(cut_id)
         graph = _call(item, "GetNodeGraph", default=None) if item is not None else None

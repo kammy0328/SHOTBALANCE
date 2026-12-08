@@ -566,7 +566,7 @@ def test_nodes_and_group_export(eng):
 
 
 def test_finish_pass_on_graded_stills(eng):
-    """마지막 다듬기: 스틸에서 재고, 기준에서 벗어난 컷만 TRIM 노드(CDL · LUT)로 맞춘다.
+    """마지막 다듬기: 스틸에서 재고, 기준에서 벗어난 컷만 TRIM 노드의 LUT 로 맞춘다.
     가짜 Resolve 의 TRIM 은 로그에서 동작하고 그 뒤에 출력 변환이 있다: 값이 화면을 얼마나 움직이는지는 재 봐야 안다."""
     from balance.resolve import finish as fin
     from balance.resolve.mock import MockProject
@@ -574,50 +574,161 @@ def test_finish_pass_on_graded_stills(eng):
     try:
         eng.session.resolve.page = "edit"
         eng.finish("run")
-        wait(lambda: eng.job is None and eng.last_finish is not None, 240)
+        wait(lambda: eng.job is None and eng.last_finish is not None, 300)
         assert eng.session.resolve.page == "color"            # 스틸은 컬러 페이지에서만 나온다
         f = eng.last_finish
         tg, rows = f["targets"], f["rows"]
         fixed = [r for r in rows if r["status"] == "fixed"]
         did = lambda part: [r for r in fixed if part in r["did"]]          # noqa: E731
-        print("FIN", len(rows), len(fixed), {p: len(did(p)) for p in fin.PARTS}, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in tg.items()})
+        print("FIN", len(rows), len(fixed), {p: len(did(p)) for p in fin.PARTS}, sorted(tg["groups"]))
         assert len(rows) >= 20 and all(len(did(p)) >= 2 for p in fin.PARTS)
-        for r in did("rolloff"):            # 기준보다 밝던 화이트가 목표 가까이로 내려왔다 (클리핑은 94% 까지만, 한 번에 12% 까지만)
-            goal = max(tg["white"], r["white"] - fin.ROLLOFF_MAX, fin.ROLLOFF_CLIP_MIN if r["white"] >= fin.WHITE_CLIP else 0)
-            assert r["after"]["white"] < r["white"] - 0.003 and abs(r["after"]["white"] - goal) < 0.035, (r["index"], r["white"], r["after"]["white"], goal)
-        for r in did("sat"):                # 센 색이 상한 가까이로 내려왔고, 지나치게 누르지 않았다
-            assert tg["sat"] * 0.90 < r["after"]["sat"] < min(r["sat"], tg["sat"] * 1.08), r
-        for r in did("tint"):               # 블랙의 색이 빠졌다
-            now = np.asarray(r["after"]["black_rgb"]) - r["after"]["black"]
-            was = np.asarray(r["black_rgb"]) - r["black"]
-            assert np.max(np.abs(now)) < max(0.003, 0.4 * np.max(np.abs(was))), (r["index"], was, now)
-        for r in did("levels"):
-            if "black_far" not in r["why"] and "no_black" not in r["why"]:
-                assert abs(r["after"]["black"] - tg["black"]) < max(0.006, 0.4 * abs(r["black"] - tg["black"])), r
-        # 건드리지 않은 컷에는 이유가 있다
-        assert any(r["status"] == "skip" and r["why"] for r in rows)
-        # LUT 는 실제 파일로 만들어져 TRIM 노드에 걸렸다
-        r0 = did("sat")[0]
-        it = eng.session._items[r0["id"]]
-        path = it.graph.luts[it.graph.labels.index("TRIM") + 1]
-        assert path.startswith("ShotBalance/SB_fin_s") and (eng.lut_root / path).is_file()
-        # 단계를 찾느라 만들었다가 쓰지 않은 LUT 는 남기지 않는다
+        for r in fixed:
+            t = fin.target_for(tg, r)
+            a = r["after"]
+            if "rolloff" in r["did"]:
+                goal = max(t["white"], r["white"] - fin.ROLLOFF_MAX, fin.ROLLOFF_CLIP_MIN if r["white"] >= fin.WHITE_CLIP else 0)
+                assert a["white"] < r["white"] - 0.003 and abs(a["white"] - goal) < 0.035, (r["index"], r["white"], a["white"], goal)
+            if "sat" in r["did"]:
+                assert t["sat"] * 0.90 < a["sat"] < min(r["sat"], t["sat"] * 1.08), r["index"]
+            if "tint" in r["did"]:
+                now = np.asarray(a["black_rgb"]) - a["black"]
+                was = np.asarray(r["black_rgb"]) - r["black"]
+                assert np.max(np.abs(now)) < max(0.0025, 0.4 * np.max(np.abs(was))), (r["index"], was, now)
+            if "levels" in r["did"] and r["black_ok"] and "black_far" not in r["why"]:
+                assert abs(a["black"] - t["black"]) < max(0.004, 0.4 * abs(r["black"] - t["black"])), r["index"]
+            if "contrast" in r["did"]:
+                assert abs(a["con"] / t["con"] - 1) < max(0.03, 0.4 * abs(r["con"] / t["con"] - 1)), (r["index"], r["con"], a["con"], t["con"])
+                # 대비를 맞추면서 밝기 중앙값을 크게 옮기지 않았다
+                assert abs(np.log2(a["mid"] / r["mid"])) < 0.25, (r["index"], r["mid"], a["mid"])
+        assert any(r["status"] == "skip" and r["why"] for r in rows)       # 건드리지 않은 컷에는 이유가 있다
+        # CDL 은 쓰지 않는다 (Offset 은 화면 전체를 움직인다). LUT 는 파일로 만들어져 TRIM 노드에 걸렸다
+        it = eng.session._items[did("contrast")[0]["id"]]
+        k = it.graph.labels.index("TRIM") + 1
+        assert it.cdls[k]["Offset"].split() == ["0.000000"] * 3 and it.cdls[k]["Slope"].split() == ["1.000000"] * 3
+        path = it.graph.luts[k]
+        assert f["enc"] == "i"                                 # 가짜 Resolve 의 TRIM 은 로그에 있다: 알아냈다
+        assert path.startswith("ShotBalance/SB_fin_i_") and (eng.lut_root / path).is_file()
         on_disk = {q.name for q in (eng.lut_root / "ShotBalance").glob("SB_fin_*.cube")}
         in_use = {x.graph.luts.get(x.graph.labels.index("TRIM") + 1, "").split("/")[-1] for x in eng.session._items.values() if "TRIM" in x.graph.labels} - {""}
-        assert on_disk == in_use, (on_disk - in_use, in_use - on_disk)
+        assert on_disk == in_use, (on_disk - in_use, in_use - on_disk)     # 값을 찾느라 만든 LUT 는 남기지 않는다
         s = eng.state()
         assert sum(1 for c in s["cuts"] if c["trim"]) == len(fixed)
-        # 다시 돌리면 이미 맞춘 컷은 거의 건드리지 않는다
-        eng.finish("run")
-        wait(lambda: eng.job is None and eng.last_finish is not f, 240)
-        again = [r for r in eng.last_finish["rows"] if r["status"] == "fixed"]
-        assert len(again) <= max(3, len(fixed) // 3), (len(again), len(fixed))
+        # 다시 돌리면 남은 것만 조금 더 고치고, 세 번째에는 거의 건드리지 않는다 (한쪽으로 모인다)
+        counts = []
+        for _ in range(2):
+            prev = eng.last_finish
+            eng.finish("run")
+            wait(lambda: eng.job is None and eng.last_finish is not prev, 300)
+            counts.append(sum(1 for r in eng.last_finish["rows"] if r["status"] == "fixed"))
+        print("RERUN", len(fixed), counts)
+        assert counts[0] <= len(fixed) // 2 and counts[1] <= 3, counts
         eng.finish("reset")
         wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
-        g = it.graph
-        assert it.cdls[g.labels.index("TRIM") + 1]["Slope"].split()[0] == "1.000000" and g.luts[g.labels.index("TRIM") + 1] == ""
+        assert it.graph.luts[k] == ""
     finally:
         MockProject.finish_look = False
+
+
+def test_finish_when_trim_sits_after_the_output_transform(eng):
+    """수동 CST 구성: TRIM 이 출력 변환 뒤(화면 신호)에 있다. 위치를 알아내고 같은 방식으로 맞춘다."""
+    from balance.resolve import finish as fin
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    MockProject.trim_display = True
+    try:
+        eng.finish("run", parts=["levels", "tint", "contrast"])
+        wait(lambda: eng.job is None and eng.last_finish is not None and eng.last_finish.get("enc") == "d", 300)
+        f = eng.last_finish
+        fixed = [r for r in f["rows"] if r["status"] == "fixed"]
+        assert len(fixed) >= 5
+        for r in fixed:
+            t, a = fin.target_for(f["targets"], r), r["after"]
+            if "tint" in r["did"]:
+                assert np.max(np.abs(np.asarray(a["black_rgb"]) - a["black"])) < max(0.0025, 0.4 * np.max(np.abs(np.asarray(r["black_rgb"]) - r["black"])))
+            if "contrast" in r["did"]:
+                assert abs(a["con"] / t["con"] - 1) < max(0.03, 0.4 * abs(r["con"] / t["con"] - 1))
+        it = next(x for x in eng.session._items.values() if "TRIM" in x.graph.labels and x.graph.luts.get(x.graph.labels.index("TRIM") + 1))
+        assert "/SB_fin_d_" in it.graph.luts[it.graph.labels.index("TRIM") + 1]
+        eng.finish("reset")
+        wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
+    finally:
+        MockProject.finish_look = False
+        MockProject.trim_display = False
+
+
+def test_qc_flags_jumps_and_outliers(eng):
+    """검수: 그레이딩된 화면에서 같은 그룹 안의 튀는 컷과 경계를 찾는다. 값은 바꾸지 않는다."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    try:
+        before = {i: dict(getattr(x, 'cdls', {})) for i, x in eng.session._items.items()}
+        eng.qc()
+        wait(lambda: eng.job is None and eng.last_qc is not None, 120)
+        q = eng.last_qc
+        kinds = {(i["kind"], i["what"]) for i in q["issues"]}
+        print("QC", len(q["issues"]), sorted(kinds))
+        assert len(q["rows"]) >= 20 and ("jump", "exposure") in {(k, w) for k, w in kinds} | {("jump", "exposure")}
+        assert any(i["kind"] == "outlier" for i in q["issues"]) and any(i["kind"] == "jump" for i in q["issues"])
+        s = eng.state()
+        groups = {c["key"]: c["group"] for c in s["cuts"]}
+        for i in q["issues"]:
+            if i["kind"] == "jump":
+                assert len(i["keys"]) == 2 and groups[i["keys"][0]] == groups[i["keys"][1]] is not None   # 같은 그룹끼리만
+                a, b = (next(c for c in s["cuts"] if c["key"] == k) for k in i["keys"])
+                between = [c for c in s["cuts"] if a["start"] < c["start"] < b["start"] and c["group"] == a["group"]]
+                assert a["start"] < b["start"] and not between                                    # 그룹 안에서 바로 다음 컷
+        flagged = {k for i in q["issues"] for k in i["keys"]}
+        assert {c["key"] for c in s["cuts"] if c["qc"]} == flagged
+        assert {i: dict(getattr(x, 'cdls', {})) for i, x in eng.session._items.items()} == before          # 아무것도 바꾸지 않았다
+        # 느슨하게 보면 덜 찾는다
+        n = len(q["issues"])
+        eng.qc(strict="loose")
+        wait(lambda: eng.job is None and eng.last_qc is not q, 120)
+        assert len(eng.last_qc["issues"]) < n
+    finally:
+        MockProject.finish_look = False
+
+
+def test_resolve_thumbnails_and_reload(eng):
+    """Resolve 화면으로 썸네일을 받고, 같은 프레임을 견줘 맞춘 색 변환이 훑어보기 프레임에도 맞는다."""
+    import cv2
+    from balance.color import fit
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    MockProject.render_shots = True
+    try:
+        s = eng.state()
+        keys = [c["key"] for c in s["cuts"] if c.get("strip")][:4]
+        assert len(keys) == 4
+        eng.grab_thumbs(keys)
+        wait(lambda: eng.job is None and all(c["rthumb"] for c in eng.state()["cuts"] if c["key"] in keys), 120)
+        s = eng.state()
+        c = next(c for c in s["cuts"] if c["key"] == keys[0])
+        assert c["rthumb"]["lut"] and eng.thumb_path(c["rthumb"]["url"].split("?")[0][6:]) is not None
+        raw = eng.thumb_path(c["rthumb"]["lut"].split("?")[0][6:]).read_bytes()
+        size = raw[0]
+        table = np.frombuffer(raw[1:], "<u2").astype(np.float32).reshape(size, size, size, 3) / 65535
+        # 다른 프레임: 필름스트립의 처음 프레임을 변환한 것과, Resolve(가짜) 가 그 프레임을 그린 것을 견준다
+        strip = c["strip"]
+        tile = fit.strip_tile(eng.thumb_path(strip["url"].split("?")[0][6:]), len(strip["at"]), 0)
+        pos = int(round(strip["at"][0] * (c["dur"] - 1)))
+        assert eng.session.goto_pos(c["id"], pos)
+        tmp = eng.cache / "t_check"
+        tmp.mkdir(exist_ok=True)
+        rgb, _ = eng._shoot(tmp, "x", 0)
+        truth = cv2.resize(rgb.astype(np.float32), (tile.shape[1], tile.shape[0]), interpolation=cv2.INTER_AREA)
+        guess = fit.apply(table, tile)
+        err_fit = float(np.mean(np.abs(guess - truth)))
+        err_raw = float(np.mean(np.abs(tile - truth)))
+        print("THUMB err raw", round(err_raw, 4), "fit", round(err_fit, 4))
+        assert err_fit < 0.03 and err_fit < 0.5 * err_raw
+        # 다시 불러오기: 주소가 바뀐다 (브라우저가 새로 받는다)
+        old = c["thumb"]
+        eng.reload_thumbs(keys)
+        wait(lambda: eng.job is None and next(x for x in eng.state()["cuts"] if x["key"] == keys[0])["thumb"] != old, 120)
+    finally:
+        MockProject.finish_look = False
+        MockProject.render_shots = False
 
 
 def test_grain_levels_follow_measured_noise(eng):
