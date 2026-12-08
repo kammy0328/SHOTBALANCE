@@ -605,3 +605,23 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 .cut, .cut canvas, .cut img { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-user-drag: none; }
 .pop-item > span { display: grid; gap: 2px; text-align: left; }
 .pop-item > span small { font: 11.5px/1.4 var(--font); color: var(--k5); white-space: normal; }
+
+.node-tg { height: 28px; min-width: 46px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--k3); background: transparent;
+  color: var(--k5); font: 600 11.5px/1 var(--font); letter-spacing: .02em; cursor: pointer; position: relative; }
+.node-tg:hover:not(:disabled) { border-color: var(--k5); color: var(--k7); }
+.node-tg.is-on { color: var(--k9, #fff); border-color: var(--k6, #8a8a8a); background: var(--k2); }
+.node-tg.is-on::before, .node-tg.is-mixed::before { content: ""; position: absolute; top: 4px; right: 4px; width: 5px; height: 5px; border-radius: 50%; background: #4cc38a; }
+.node-tg.is-mixed::before { background: #d9a441; }
+.node-tg:disabled { opacity: .4; cursor: default; }
+.wb-fine { display: grid; grid-template-columns: auto repeat(4, 1fr); gap: 4px; align-items: center; margin-top: 8px; }
+.wb-fine > span { font: 11px/1 var(--font); color: var(--k5); padding-right: 2px; }
+.wb-half { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 24px; padding: 0 4px; border-radius: 6px;
+  border: 1px solid var(--k3); background: transparent; color: var(--k6, #9a9a9a); font: 11px/1 var(--font); cursor: pointer; white-space: nowrap; }
+.wb-half i { width: 6px; height: 6px; border-radius: 50%; }
+.wb-half.hc i { background: var(--cool); } .wb-half.hw i { background: var(--warm); } .wb-half.hg i { background: var(--grn); } .wb-half.hm i { background: var(--mag); }
+.wb-half:hover:not(:disabled) { border-color: var(--k5); color: var(--k8); }
+.wb-half:disabled { opacity: .4; }
+.steps-4 { grid-template-columns: repeat(4, 1fr) !important; }
+.steps-4 .step span { font-size: 12px; }
+#m-adj .step { justify-content: center; }
+#m-adj small { color: var(--k5); font-weight: 400; margin-left: 4px; }

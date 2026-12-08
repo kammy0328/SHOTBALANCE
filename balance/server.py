@@ -293,11 +293,19 @@ class AppServer:
                     if not alive and trusted:
                         gone = gone or now
                         if now - gone > 1.5:
+                            print("앱 창이 닫혀 끝냅니다", flush=True)
                             break        # 창이 닫혔다
                 if self.hub.count:
                     continue
+                if proc is not None and trusted and proc.poll() is None:
+                    # 앱 창이 떠 있는 동안에는 연결이 잠깐 끊겨도 끝내지 않는다. Mac 에서 창이 Resolve 뒤로 가거나
+                    # 화면이 잠들면 브라우저가 연결을 멈추는데, 예전에는 이것을 창이 닫힌 것으로 보고 8초 뒤에 끝났다
+                    continue
                 if self.hub.ever:
-                    if idle_exit and now - self.hub.last_seen > idle_exit:
+                    # 앱 창이 아닌 기본 브라우저(사파리 등)로 열었으면 탭이 뒤로 가도 끝내지 않도록 오래 기다린다
+                    limit = idle_exit if proc is not None else max(idle_exit or 0, 1800.0)
+                    if idle_exit and now - self.hub.last_seen > limit:
+                        print(f"UI 연결이 {limit:.0f}초 동안 없어 끝냅니다", flush=True)
                         break
                 elif idle_exit and now - t0 > startup:
                     break

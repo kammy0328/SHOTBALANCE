@@ -1584,6 +1584,7 @@ class Engine:
                     r["total"] = float(np.sqrt(r["noise"] ** 2 + (grains[k - 1] ** 2 if k else 0.0)))
                     with self.lock:
                         self.store.cuts[r["key"]]["grain"] = k
+                        self.store.cuts[r["key"]]["grain_on"] = k > 0
                 self.last_grain = dict(target=target, grains=grains, rows=rows)
                 used = sorted({r["level"] for r in rows})
                 self._toast(f"그레인: {len(rows)}컷에 단계 {', '.join(str(u) if u else '없음' for u in used)} 을(를) 나눠 켰습니다", "ok")
@@ -1606,6 +1607,31 @@ class Engine:
             ids = None if keys is None else [c["id"] for k in keys for c in self.by_key.get(k, [])]
 
         def run():
+            if which == "grain":
+                # 그레인: 켤 때 그레인 맞추기로 고른 단계가 있으면 그 노드만 켠다 (Grain, Grain 2 … 를 한꺼번에 켜지 않는다)
+                gl = label.strip().lower()
+                done = missing = 0
+                for c in self.cuts:
+                    if ids is not None and c["id"] not in ids:
+                        continue
+                    idx = [i + 1 for i, lb in enumerate(c.get("labels") or []) if lb.startswith(gl)]
+                    if not idx:
+                        missing += 1
+                        continue
+                    level = (self.store.cuts.get(c["key"]) or {}).get("grain")
+                    ok = [self.session.set_node_enabled(c["id"], i, bool(enabled) and (not level or n == int(level)))
+                          for n, i in enumerate(idx, 1)]
+                    if all(ok):
+                        done += 1
+                        with self.lock:
+                            self.store.cuts[c["key"]]["grain_on"] = bool(enabled)
+                word = "켰습니다" if enabled else "껐습니다"
+                if not done:
+                    self._toast(f"라벨이 {label} (으)로 시작하는 노드를 찾지 못했습니다 (Resolve 19 이상 필요)", "warn")
+                else:
+                    self._toast(f"{label} 노드를 {done}컷에서 {word}", "ok")
+                self._bump()
+                return
             done, missing = self.session.set_nodes_enabled(label, enabled, ids)
             if which == "nr" and done:
                 with self.lock:
@@ -1613,6 +1639,7 @@ class Engine:
                         if (ids is None or c["id"] in ids) and self._nr_index(c):
                             self.store.cuts[c["key"]]["nr"] = bool(enabled)
             word = "켰습니다" if enabled else "껐습니다"
+            self._bump()
             if not done:
                 self._toast(f"라벨이 {label} 인 노드를 찾지 못했습니다. 설정에서 라벨을 확인하세요 (Resolve 19 이상 필요)", "warn")
             else:
@@ -2552,6 +2579,7 @@ class Engine:
                     "has_nr": bool(self._nr_index(cut)),
                     "nr_on": self._nr_state(k) if self._nr_index(cut) else None,
                     "gnoise": c.get("gnoise"),
+                    "grain_on": (c.get("grain_on") is not False) and c.get("grain") != 0,
                     "has_grain": any(lb.startswith(st.settings["grain_label"].strip().lower()) for lb in (cut.get("labels") or [])),
                     "strip": ({"url": f"thumb/{entry['thumb_s']}?v={entry.get('t', 0)}.{self.thumb_epoch}", "at": a.get("strip") or []}
                               if a and entry.get("thumb_s") and a.get("strip") else None),

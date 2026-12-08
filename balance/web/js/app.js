@@ -96,6 +96,7 @@ function render() {
   if (ui.view === "edge") renderPairs(); else renderGrid();
   renderWedge();
   renderMeter();
+  renderAdj();
   if (!ui.entered && ui.st.cuts.length) {
     ui.entered = true;
     app.classList.add("is-entering");
@@ -115,6 +116,16 @@ function renderBar() {
   $("#btn-undo").disabled = !st.can_undo || !!st.job;
   $("#btn-redo").disabled = !st.can_redo || !!st.job;
   $("#btn-rescan").disabled = !c.project;
+  for (const [id, has, on] of [["#tg-nr", "has_nr", "nr_on"], ["#tg-grain", "has_grain", "grain_on"]]) {
+    const b = $(id), keys = selKeys();
+    const pool = st.cuts.filter((x) => x[has] && (!keys.length || keys.includes(x.key)));
+    const n = pool.filter((x) => x[on]).length;
+    b.hidden = !st.cuts.some((x) => x[has]);
+    b.disabled = !c.project || !pool.length;
+    b.classList.toggle("is-on", pool.length > 0 && n === pool.length);
+    b.classList.toggle("is-mixed", n > 0 && n < pool.length);
+    b.title = `${b.dataset.which === "nr" ? "NR" : "Grain"}: ${keys.length ? `고른 ${pool.length}컷` : `전체 ${pool.length}컷`} 중 ${n}컷 켜짐. 누르면 ${n ? "끕니다" : "켭니다"}`;
+  }
   const qn = st.qc ? new Set(st.qc.issues.flatMap((i) => i.keys)).size : 0;
   $("#qc-count").hidden = !qn;
   $("#qc-count").textContent = qn;
@@ -733,7 +744,9 @@ function renderMeter() {
     ss.setAttribute("aria-checked", String(!!one.total.use_sat));
     ss.disabled = !hasSat || one.excluded || one.locked || !st.settings.sat_enabled || !one.total.use_exp;
   }
-  $("#sat-down").disabled = $("#sat-up").disabled = allLocked;
+  $("#sat-down").disabled = $("#sat-up").disabled = $("#sat-down-h").disabled = $("#sat-up-h").disabled = allLocked;
+  $$(".wb-half").forEach((b) => { b.disabled = allLocked; });
+  renderAdj();
   let sn = "";
   if (hasSat) sn = `<i class="conf" data-c="${one.auto.sat_conf}" title="${F.CONF[one.auto.sat_conf]}"></i><span>자동: 카메라 ${F.esc(one.auto.cam)} 를 기준 카메라에 맞춤 ${F.percent(one.auto.sat)}${one.total.use_sat ? "" : " (적용 안 함)"}</span>`;
   else if (one && hasAuto(one) && one.auto.sat_method === "ref" && one.auto.cam) sn = `<span>기준 카메라 ${F.esc(one.auto.cam)}</span>`;
@@ -1120,6 +1133,27 @@ function stepSize(ev) {
   return ev && (ev.ctrlKey || ev.metaKey) ? s.exp_coarse : ev && ev.shiftKey ? s.exp_fine : s.exp;
 }
 
+/* 암부 디테일: 지금 고른 범위(컷 / 그룹 전체)의 ADJ 가 있는 컷 */
+function adjKeys() {
+  const m = mode();
+  let cuts = m === "group" ? ui.st.cuts.filter((c) => c.group === activeGroup().id) : m === "cut" ? selCuts() : [];
+  return [...new Set(cuts.filter((c) => c.has_adj).map((c) => c.key))];
+}
+function renderAdj() {
+  const st = ui.st, sec = $("#m-adj");
+  if (!sec) return;
+  const any = st.cuts.some((c) => c.has_adj), m = mode();
+  sec.hidden = !any || m === "none";
+  if (sec.hidden) return;
+  const keys = adjKeys(), cuts = st.cuts.filter((c) => keys.includes(c.key)), on = cuts.filter((c) => c.adj);
+  $("#adj-scope").textContent = m === "group" ? `그룹 ${keys.length}컷` : keys.length > 1 ? `${keys.length}컷` : "";
+  const lv = { low: "약하게", mid: "보통", high: "세게" };
+  const ss = new Set(on.map((c) => c.adj.strength));
+  $("#adj-val").textContent = !on.length ? "없음" : on.length < cuts.length ? `${on.length}/${cuts.length}컷` : ss.size === 1 ? lv[[...ss][0]] || "" : "여러 값";
+  $$("#m-adj [data-adj]").forEach((b) => { b.disabled = !keys.length || !!st.job || (b.dataset.adj === "reset" && !on.length); });
+  $("#adj-note").textContent = !keys.length ? `고른 컷에 ${st.settings.adj_label} 노드가 없습니다` : `${st.settings.look_label} 앞 ${st.settings.adj_label} 노드에 겁니다. 컷당 스틸 3장`;
+}
+
 function intent(delta) {
   const m = mode();
   if (m === "none") return;
@@ -1127,11 +1161,11 @@ function intent(delta) {
   return act("intent", { scope: "cut", keys: selKeys(), ...delta });
 }
 
-function satNudge(dir, ev) {
-  const b = $(dir > 0 ? "#sat-up" : "#sat-down");
+function satNudge(dir, ev, half = false) {
+  const b = $(dir > 0 ? (half ? "#sat-up-h" : "#sat-up") : (half ? "#sat-down-h" : "#sat-down"));
   if (b.disabled || mode() === "none") return;
   flash(b, "is-down", 130);
-  const k = ev && (ev.ctrlKey || ev.metaKey) ? 4 : ev && ev.shiftKey ? 0.4 : 1;      // 20% / 2% / 5%
+  const k = half ? 0.5 : ev && (ev.ctrlKey || ev.metaKey) ? 4 : ev && ev.shiftKey ? 0.4 : 1;      // 2.5% / 20% / 2% / 5%
   intent({ sat: dir * k * ui.st.steps.sat });
 }
 
@@ -1615,6 +1649,25 @@ function wire() {
   $("#sw-sat").addEventListener("click", () => { const c = selCuts()[0]; if (c) act("cut", { keys: [c.key], use_sat: !c.total.use_sat }); });
   hold($("#sat-up"), (e) => satNudge(1, e));
   hold($("#sat-down"), (e) => satNudge(-1, e));
+  hold($("#sat-up-h"), (e) => satNudge(1, e, true));
+  hold($("#sat-down-h"), (e) => satNudge(-1, e, true));
+  $$(".wb-half").forEach((b) => hold(b, () => intent(b.dataset.temp ? { temp: +b.dataset.temp } : { tint: +b.dataset.tint })));
+  // 헤더의 NR · Grain: 고른 컷(없으면 전체)에서 켜져 있는 것이 하나라도 있으면 끄고, 아니면 켠다
+  $$(".node-tg").forEach((b) => b.addEventListener("click", () => {
+    const which = b.dataset.which, keys = selKeys();
+    const pool = ui.st.cuts.filter((c) => (which === "nr" ? c.has_nr : c.has_grain) && (!keys.length || keys.includes(c.key)));
+    if (!pool.length) return toast(`${which === "nr" ? ui.st.settings.nr_label : ui.st.settings.grain_label} 노드가 있는 컷이 없습니다`);
+    const anyOn = pool.some((c) => (which === "nr" ? c.nr_on : c.grain_on));
+    act("nodes", { which, on: !anyOn, keys: keys.length ? keys : null });
+  }));
+  // 암부 디테일: 컷 · 그룹 단위로 바로
+  $$("#m-adj [data-adj]").forEach((b) => b.addEventListener("click", () => {
+    const keys = adjKeys();
+    if (!keys.length) return;
+    const v = b.dataset.adj;
+    act("shadow", v === "reset" ? { action: "reset", keys } : { action: "run", keys, strength: v, top: (ui.sh && ui.sh.top) || 0.30 });
+    if (v !== "reset") toast(`${keys.length}컷: ${ui.st.settings.look_label} 을 잠깐 끄고 켜며 스틸을 뽑습니다. 끝날 때까지 Resolve 를 건드리지 마세요`);
+  }));
   $("#btn-reset-intent").addEventListener("click", () => intent({ reset: true }));
   $("#act-ref").addEventListener("click", () => toggleFlag("ref"));
   $("#act-lock").addEventListener("click", () => toggleFlag("locked"));

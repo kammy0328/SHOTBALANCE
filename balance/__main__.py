@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -24,18 +25,33 @@ def _running_instance(lock: Path) -> str | None:
 
 
 def _setup_log() -> None:
-    """콘솔이 없는 실행(pythonw, exe)에서는 출력이 갈 곳이 없으므로 로그 파일로 돌린다."""
-    if sys.stdout is not None and sys.stderr is not None:
-        return
+    """콘솔이 없는 실행(pythonw, exe, Mac 의 .app)에서는 출력이 갈 곳이 없으므로 로그 파일로 돌린다.
+    프로그램이 갑자기 꺼질 때 원인을 남긴다: 잡히지 않은 오류(스레드 포함)와 파이썬 밖에서 죽은 것(faulthandler)."""
+    import faulthandler
+    import threading
+    import traceback
     try:
         path = config.data_dir() / "balance.log"
         if path.is_file() and path.stat().st_size > 1_000_000:
-            path.unlink()
+            path.replace(path.with_suffix(".old.log"))
         f = open(path, "a", encoding="utf-8", buffering=1)
-        sys.stdout = sys.stdout or f
-        sys.stderr = sys.stderr or f
     except OSError:
+        return
+    frozen = bool(getattr(sys, "frozen", False))
+    if frozen or sys.stdout is None:
+        sys.stdout = f
+    if frozen or sys.stderr is None:
+        sys.stderr = f
+    print(f"\n==== {APP_NAME} {__version__} 시작 {time.strftime('%Y-%m-%d %H:%M:%S')} ({sys.platform}) ====", file=f, flush=True)
+    try:
+        faulthandler.enable(f, all_threads=True)          # 메모리 오류 등으로 죽을 때 스택을 남긴다
+    except (OSError, ValueError, RuntimeError):
         pass
+
+    def hook(a):
+        print(f"[스레드 {a.thread.name if a.thread else '?'}] 잡히지 않은 오류", file=f, flush=True)
+        traceback.print_exception(a.exc_type, a.exc_value, a.exc_traceback, file=f)
+    threading.excepthook = hook
 
 
 def _fatal(text: str, icon: int = 0x10) -> None:
