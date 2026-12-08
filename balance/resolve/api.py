@@ -149,6 +149,17 @@ class ResolveSession:
         n = int(_call(item, "GetNumNodes", default=0) or 0)
         return [str(_call(item, "GetNodeLabel", i, default="") or "") for i in range(1, n + 1)]
 
+    def _node_tools(self, item, n: int) -> list[list[str]]:
+        """노드마다 들어 있는 도구 이름 (소문자). Graph.GetToolsInNode 가 없는 버전이면 빈 목록."""
+        graph = _call(item, "GetNodeGraph", default=None)
+        if not graph:
+            return [[] for _ in range(n)]
+        out = []
+        for i in range(1, n + 1):
+            tools = _call(graph, "GetToolsInNode", i, default=None) or []
+            out.append([str(t).strip().lower() for t in tools] if isinstance(tools, (list, tuple)) else [])
+        return out
+
     def scan(self, node_label: str) -> list[dict]:
         """현재 타임라인의 컷 목록. 이후의 write_cdl · goto 는 이 스캔 결과를 대상으로 한다."""
         project = self._project()
@@ -199,6 +210,10 @@ class ResolveSession:
                 uid = str(_call(item, "GetUniqueId", default="") or f"v{t}:{start}")
                 labels = self._node_labels(item)
                 low = [lb.strip().lower() for lb in labels]
+                tools = self._node_tools(item, len(labels))
+                meta = _call(mpi, "GetMetadata", default={}) or {}
+                meta = {k: v for k, v in meta.items() if k in ("Camera Type", "Camera Manufacturer", "Camera Model", "Gamma Notes",
+                                                              "Color Space Notes", "Gamma", "Colour Space Notes")} if isinstance(meta, dict) else {}
                 node = next((i + 1 for i, lb in enumerate(labels) if lb.strip().lower() == want), None)
                 match = next((i + 1 for i, lb in enumerate(labels) if lb.strip().lower() == want_match), None)
                 group = _call(item, "GetColorGroup", default=None)
@@ -215,7 +230,7 @@ class ResolveSession:
                     data_level=str(props.get("Data Level", "") or "") or None,
                     clip_color=str(_call(item, "GetClipColor", default="") or "") or None,
                     resolve_group=str(_call(group, "GetName", default="")) or None if group else None,
-                    node_index=node, match_index=match, node_count=len(labels), labels=low))
+                    node_index=node, match_index=match, node_count=len(labels), labels=low, tools=tools, meta=meta))
         found.sort(key=lambda c: (c["start"], c["track"]))
         for i, c in enumerate(found, 1):
             c["index"] = i

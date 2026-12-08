@@ -50,6 +50,24 @@ def ensure(root: Path, sat: float, density: float) -> tuple[str, bool]:
     return rel, True
 
 
+def ensure_adj(root: Path, d, created: set | None = None) -> str:
+    """암부 디테일 LUT 를 만들고 SetLUT 에 넘길 상대 경로를 돌려준다. 아무것도 하지 않으면 빈 문자열."""
+    import numpy as np
+    from ..color import shadow
+    if not np.any(np.abs(np.asarray(d)) > 1e-5):
+        return ""
+    fname = shadow.name(d)
+    path = root / SUBDIR / fname
+    if not (path.is_file() and path.stat().st_size > 1000):
+        if created is not None:
+            created.add(fname)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(lut.cube_text(shadow.table(d), f"ShotBalance shadow detail {fname[7:-5]}"), encoding="ascii")
+        os.replace(tmp, path)
+    return f"{SUBDIR}/{fname}"
+
+
 def ensure_finish(root: Path, params: dict, created: set | None = None) -> str:
     """마지막 다듬기 LUT 를 만들고 SetLUT 에 넘길 상대 경로를 돌려준다. 아무것도 하지 않는 값이면 빈 문자열.
     이번에 새로 만든 파일은 created 에 적는다 (값을 찾느라 만들었다가 쓰지 않게 된 것을 지울 수 있게)."""

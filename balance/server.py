@@ -91,6 +91,8 @@ def _actions(engine: Engine, quit_cb):
         "models": lambda d: engine.download_models(bool(d.get("hq"))),
         "finish": lambda d: engine.finish(str(d.get("action", "run")), d.get("keys"), d.get("parts"),
                                           str(d.get("tint", "neutral")), float(d.get("sat_top", 0.25))),
+        "shadow": lambda d: engine.shadow(str(d.get("action", "run")), d.get("keys"), str(d.get("strength", "mid")),
+                                          float(d.get("top", 0.30))),
         "qc": lambda d: engine.qc(d.get("keys"), str(d.get("strict", "normal"))),
         "thumbs/resolve": lambda d: engine.grab_thumbs(d.get("keys")),
         "thumbs/reload": lambda d: engine.reload_thumbs(d.get("keys")),

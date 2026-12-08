@@ -92,6 +92,7 @@ class Engine:
         self.last_finish: dict | None = None       # 마지막 다듬기 결과 (저장하지 않는다)
         self.last_grain: dict | None = None        # 그레인 맞추기 결과 (저장하지 않는다)
         self.last_qc: dict | None = None           # 검수 결과 (저장하지 않는다)
+        self.last_shadow: dict | None = None       # 암부 디테일 결과 (저장하지 않는다)
         self.thumb_epoch = 0                       # 썸네일 다시 불러오기: 브라우저 캐시를 버리게 한다
         self.version = 0
         self.undo_stack: list[dict] = []
@@ -240,12 +241,42 @@ class Engine:
         # 그룹의 레퍼런스가 이 타임라인에 없으면 그대로 두되, 매칭 때는 중앙값으로 처리된다
 
     # ============================================================ 색공간
+    # 필름 에뮬레이션 · 출력 변환을 하는 OFX 로 보는 도구 이름 (GetToolsInNode 가 돌려주는 이름의 일부, 소문자)
+    _LOOK_TOOLS = ("film", "dehancer", "filmconvert", "cineprint", "genesis", "kodak", "fuji", "print", "emulation",
+                   "look", "colourlab", "colorlab", "ravengrade")
+
+    def _cm(self, cut: dict) -> dict:
+        """수동 컬러 매니지먼트 구성을 알아낸다 (프로젝트가 RCM 이 아니고, 노드에 Color Space Transform 이 있거나
+        라벨이 IDT · CST 인 노드가 있을 때). idt: 입력 변환 노드, odt: 화면으로 내보내는 노드 (출력 CST 나 필름 룩 OFX)."""
+        labels, tools = cut.get("labels") or [], cut.get("tools") or []
+        st = self.store.settings if self.store else config.DEFAULT_SETTINGS
+        cst = [i + 1 for i, t in enumerate(tools) if any("color space transform" in x or "colour space transform" in x for x in t)]
+        named = [i + 1 for i, lb in enumerate(labels) if lb.startswith(("idt", "cst", "input cst", "dwg", "in cst"))]
+        idt = (cst or named or [None])[0]
+        look = st["look_label"].strip().lower()
+        odt_named = [i + 1 for i, lb in enumerate(labels) if lb.startswith(("odt", "out cst", "output", look))]
+        odt_tool = [i + 1 for i, t in enumerate(tools) if any(any(k in x for k in self._LOOK_TOOLS) for x in t)]
+        odt_cst = [i for i in cst if idt is not None and i > idt]
+        odt = ((odt_cst or odt_named or odt_tool) or [None])[-1] if idt is not None else None
+        manual = idt is not None and not self.conn.get("rcm")
+        exp = cut.get("node_index")
+        return dict(manual=manual, idt=idt, odt=odt, by="tool" if cst else ("label" if named else None),
+                    exposure_before_idt=bool(manual and exp is not None and exp < idt))
+
     def _space_for(self, cut: dict, guess: dict | None = None) -> tuple[str, str]:
         st = self.store.settings
         user = self.store.cuts.get(cut["key"], {}).get("space")
         if user in spaces.SPACES:
             return user, "user"
         sid = spaces.from_resolve_name(cut.get("resolve_space"))
+        if sid is None and not self.conn.get("rcm"):
+            # 수동 컬러 매니지먼트 (또는 아무것도 정하지 않은 프로젝트): Resolve 에 입력 색공간이 없다.
+            # 클립 메타데이터(감마 메모 · 카메라 기종)로 정한다. IDT 노드의 CST 설정은 API 로 읽을 수 없다
+            cam, _why = spaces.from_camera(cut.get("meta"))
+            if cam:
+                return cam, "camera"
+            if self._cm(cut)["manual"] and guess and guess.get("space") and guess.get("confidence", 0) >= 0.5:
+                return guess["space"], "guess"
         if sid is None and self.conn.get("rcm"):
             # 클립에 따로 정한 값이 없거나('프로젝트 설정 따름', 빈 값) 모르는 이름이면 프로젝트의 입력 색공간을 따른다
             sid = spaces.from_resolve_name(self.conn.get("input_space"))
@@ -617,6 +648,171 @@ class Engine:
 
         self.rworker.submit(run)
 
+    # ========================================================= 암부 디테일 (ADJ)
+    def shadow(self, action: str = "run", keys=None, strength: str = "mid", top: float = 0.30) -> None:
+        """룩(LOOK 노드, 필름 에뮬레이션 OFX 등)이 블랙 근처를 뭉개는 만큼을 ADJ 노드에서 미리 펼친다 (color/shadow.py).
+        컷마다 같은 프레임을 LOOK · TRIM 을 끈 채로(= ADJ 에서 나가는 로그) 한 장, 다 켠 채로 한 장 뽑아 룩의 곡선을 재고,
+        블랙 포인트와 화면 밝기 top 위는 그대로 둔 채 그 사이만 펼치는 LUT 를 ADJ 에 건다. 건 뒤에 한 장 더 뽑아 확인한다.
+        action: run = 재고 건다, reset = ADJ 에 건 LUT 를 뗀다."""
+        from .color import shadow as sh
+        from .resolve import finish as fin
+        s_val = sh.STRENGTH.get(strength, sh.STRENGTH["mid"])
+        top = float(min(max(top, 0.12), 0.45))
+        with self.lock:
+            if self.session is None or self.store is None or self.job is not None:
+                if self.job is not None and self.store is not None:
+                    self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
+                return
+            adj = self.store.settings["adj_label"].strip().lower()
+            look = self.store.settings["look_label"].strip().lower()
+            trim = self.store.settings["trim_label"].strip().lower()
+            cuts = [c for c in self.cuts if adj in (c.get("labels") or []) and (keys is None or c["key"] in keys)]
+            if action == "reset":
+                cuts = [c for c in cuts if self.store.cuts.get(c["key"], {}).get("adj")]
+            if not cuts:
+                self._toast(f"라벨이 {self.store.settings['adj_label']} 인 노드가 있는 컷이 없습니다. {self.store.settings['look_label']} 노드 바로 앞에 만들어 주세요"
+                            if action != "reset" else "ADJ 에 건 값이 없습니다", "warn")
+                return
+            self.job = {"kind": "shadow", "total": len(cuts), "done": 0, "active": [], "cancel": False, "groups": [], "started": time.time()}
+        self._bump(save=False)
+        label = self.store.settings["adj_label"]
+        wait = 0.0 if self.conn.get("demo") else 0.5
+        tmp = self.cache / "shadow"
+        tmp.mkdir(parents=True, exist_ok=True)
+        created: set[str] = set()
+
+        def idx_of(c, pre):
+            return [i + 1 for i, lb in enumerate(c.get("labels") or []) if lb.startswith(pre)]
+
+        def set_lut(c, rel) -> bool:
+            if self.session.write_lut(c["id"], label, rel):
+                return True
+            self.session.refresh_luts()
+            return self.session.write_lut(c["id"], label, rel)
+
+        def step():
+            self.job["done"] += 1
+            self._bump(save=False)
+
+        def run():
+            rows = []
+            try:
+                self.session.open_color_page()
+                if action == "reset":
+                    for c in cuts:
+                        set_lut(c, "")
+                        with self.lock:
+                            self.store.cuts[c["key"]]["adj"] = None
+                        step()
+                    self.last_shadow = None
+                    self._toast(f"{label} 노드의 암부 LUT 를 {len(cuts)}컷에서 뗐습니다", "ok")
+                    return
+                for c in cuts:
+                    if self.job["cancel"]:
+                        break
+                    r = dict(key=c["key"], id=c["id"], index=c["index"], status="skip", why=None)
+                    rows.append(r)
+                    looks, trims = idx_of(c, look), idx_of(c, trim)
+                    if not looks:
+                        r["why"] = "no_look"
+                        step()
+                        continue
+                    if not self.session.goto(c["id"]):
+                        step()
+                        continue
+                    with ExitStack() as hold:
+                        hold.enter_context(self._nr_paused(c))
+                        set_lut(c, "")
+                        # 1) LOOK · TRIM 을 끈 화면 = ADJ 에서 나가는 로그 신호. 무슨 일이 있어도 다시 켠다
+                        try:
+                            for i in looks + trims:
+                                self.session.set_node_enabled(c["id"], i, False)
+                            xa, _ = self._shoot(tmp, "x", wait)
+                        finally:
+                            for i in looks + trims:
+                                self.session.set_node_enabled(c["id"], i, True)
+                        ya, _ = self._shoot(tmp, "y", wait)
+                        if xa is None or ya is None or xa.shape != ya.shape:
+                            if not rows[:-1] and c is cuts[0]:
+                                raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지 확인하세요")
+                            r["why"] = "no_still"
+                            step()
+                            continue
+                        xs, ys = self._small(xa), self._small(ya)
+                        xl, yl = sh.luma_in(xs), ys @ sh.LUMA_OUT
+                        if float(np.mean(np.abs(xl - yl))) < 0.004:
+                            r["why"] = "look_off_failed"            # LOOK 을 꺼도 화면이 같다: 끄기가 안 된다 (Resolve 19 미만)
+                            step()
+                            continue
+                        f = sh.fit_curve(xl, yl)
+                        if f is None:
+                            r["why"] = "no_curve"
+                            step()
+                            continue
+                        x0 = float(np.percentile(xl, 0.2))          # 가장 어두운 곳(블랙 포인트)은 그대로 둔다
+                        x1 = sh.x_at(f, top)
+                        d, k = sh.design(f, x0, x1, s_val)
+                        y0 = float(np.percentile(yl, 0.5))
+                        r["crush"] = sh.crush(f, x0, x1)
+                        if r["crush"] >= sh.CRUSH_OK:
+                            r["why"] = "no_crush"                # 이 컷은 룩이 블랙을 뭉개지 않는다
+                            step()
+                            continue
+                        if not np.any(d) or float(((yl > y0 - 0.005) & (yl < top)).mean()) < 0.02:
+                            r["why"] = "no_shadow"
+                            step()
+                            continue
+                        rel = luts.ensure_adj(self.lut_root, d, created)
+                        self.session.refresh_luts()
+                        if not set_lut(c, rel):
+                            r["why"] = "write_failed"
+                            step()
+                            continue
+                        yb, _ = self._shoot(tmp, "z", wait)
+                    if yb is None or yb.shape != ya.shape:
+                        set_lut(c, "")
+                        r["why"] = "no_still"
+                        step()
+                        continue
+                    rep = sh.report(yl, self._small(yb) @ sh.LUMA_OUT, y0, top)
+                    if abs(rep["above_shift"]) > 0.01:
+                        set_lut(c, "")                   # 미드톤이 움직였다 (노드 순서가 다르다): 걸지 않는다
+                        r.update(why="moved_mids", **rep)
+                        step()
+                        continue
+                    grid = np.linspace(0, 1, 9)
+                    r.update(status="fixed", k=k, x0=x0, x1=x1, lut=rel, curve=[round(float(v), 4) for v in np.interp(grid, np.linspace(0, 1, len(f)), f)], **rep)
+                    with self.lock:
+                        self.store.cuts[c["key"]]["adj"] = dict(lut=rel, k=k, strength=strength, top=top)
+                    step()
+                self.last_shadow = dict(rows=rows, strength=strength, top=top)
+                done = [r for r in rows if r["status"] == "fixed"]
+                if done:
+                    gain = np.median([r["detail_x"] for r in done if r.get("detail_x")]) if any(r.get("detail_x") for r in done) else 1.0
+                    self._toast(f"암부 디테일: {len(done)}컷에 걸었습니다. 뭉친 넓이 {np.mean([r['crushed_before'] for r in done]) * 100:.0f}% → "
+                                f"{np.mean([r['crushed_after'] for r in done]) * 100:.0f}%, 암부 디테일 ×{gain:.2f}", "ok")
+                else:
+                    self._toast("암부 디테일: 건 컷이 없습니다. 표에서 이유를 확인하세요", "warn")
+            except Exception as e:  # noqa: BLE001
+                self._toast(f"암부 디테일을 끝내지 못했습니다: {e}", "error")
+            finally:
+                with self.lock:
+                    used = {c.get("adj", {}).get("lut", "").split("/")[-1] for c in self.store.cuts.values() if c.get("adj")}
+                    self.job = None
+                if luts.drop_unused_finish(self.lut_root, created, used):
+                    self.session.refresh_luts()
+                self._bump()
+
+        self.rworker.submit(run)
+
+    @staticmethod
+    def _small(rgb, width: int = 640):
+        import cv2
+        h, w = rgb.shape[:2]
+        if w <= width:
+            return rgb
+        return cv2.resize(rgb.astype(np.float32), (width, max(2, int(round(h * width / w)))), interpolation=cv2.INTER_AREA).astype(np.float64)
+
     # ========================================================= 마지막 다듬기
     @staticmethod
     def _trim_state(t) -> dict:
@@ -680,6 +876,17 @@ class Engine:
         tmp = self.cache / "finish"
         tmp.mkdir(parents=True, exist_ok=True)
         enc_box = {"enc": {"display": "d", "log": "i"}.get(self.store.settings.get("trim_space", "auto"))}
+        if enc_box["enc"] is None:
+            # 수동 컬러 매니지먼트: TRIM 이 출력 변환(출력 CST · 필름 룩 OFX) 뒤면 화면 신호, IDT 와 그 사이면 타임라인 로그
+            votes = []
+            for c in cuts:
+                m = self._cm(c)
+                t = (c.get("labels") or []).index(want) + 1 if want in (c.get("labels") or []) else None
+                if m["manual"] and m["odt"] and t:
+                    votes.append("d" if t > m["odt"] else ("i" if t > m["idt"] else None))
+            votes = [v for v in votes if v]
+            if votes and votes.count(votes[0]) == len(votes):
+                enc_box["enc"] = votes[0]
 
         def state_of(c):
             st = self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))
@@ -1105,8 +1312,9 @@ class Engine:
         이 값이 바뀌면 받아 둔 그림은 오래된 것이다."""
         from .color import finlut
         t = self.store.cuts.get(key, {}).get("trim")
+        a = self.store.cuts.get(key, {}).get("adj")
         return json.dumps([[[round(float(x), 5) for x in v] for v in self._cdl(key)], self._lut(key),
-                           finlut.name(self._trim_state(t)["lut"]) if t else ""])
+                           finlut.name(self._trim_state(t)["lut"]) if t else "", (a or {}).get("lut", "")])
 
     # ============================================================ Resolve 썸네일
     def grab_thumbs(self, keys=None) -> None:
@@ -1894,7 +2102,7 @@ class Engine:
             for k, v in kw.items():
                 if k not in config.DEFAULT_SETTINGS:
                     continue
-                if k in ("node_label", "match_label", "nr_label", "grain_label", "trim_label"):
+                if k in ("node_label", "match_label", "nr_label", "grain_label", "trim_label", "adj_label", "look_label"):
                     v = str(v).strip()[:40] or config.DEFAULT_SETTINGS[k]
                     rescan = rescan or v != st[k]
                 elif k == "density":
@@ -2014,7 +2222,7 @@ class Engine:
                               "exp_coarse": config.EXP_STEP_COARSE, "wb": config.WB_STEP, "sat": config.SAT_STEP},
                     "densities": list(lut.DENSITIES), "lut_error": self.lut_error,
                     "suggestions": self._suggestions() if self.store is not None else [],
-                    "finish": self.last_finish, "grain": self.last_grain, "qc": self.last_qc,
+                    "finish": self.last_finish, "grain": self.last_grain, "qc": self.last_qc, "shadow": self.last_shadow,
                     "thumb_epoch": self.thumb_epoch}
             if self.job is not None:
                 j = self.job
@@ -2057,6 +2265,10 @@ class Engine:
                     "noise": (a.get("stats", {}).get("noise") if a and not stale else None),
                     "labels": cut.get("labels") or [],
                     "has_trim": st.settings["trim_label"].strip().lower() in (cut.get("labels") or []),
+                    "has_adj": st.settings["adj_label"].strip().lower() in (cut.get("labels") or []),
+                    "cm": (lambda m: m if m["manual"] else None)(self._cm(cut)),
+                    "camera": spaces.from_camera(cut.get("meta"))[1] or None,
+                    "adj": c.get("adj"),
                     "trim": c.get("trim"),
                     "has_nr": bool(self._nr_index(cut)),
                     "nr_on": self._nr_state(k) if self._nr_index(cut) else None,
