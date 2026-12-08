@@ -342,8 +342,14 @@ class ResolveSession:
                     nc += 1
         return ng, nc
 
+    def open_color_page(self) -> None:
+        """스틸 내보내기는 컬러 페이지에서만 된다."""
+        res = self.resolve
+        if res is not None and _call(res, "GetCurrentPage", default="") != "color":
+            _call(res, "OpenPage", "color", default=False)
+
     def export_still(self, path) -> bool:
-        """지금 재생헤드 프레임을 (그레이딩이 적용된 그대로) 파일로 내보낸다."""
+        """지금 재생헤드 프레임을 (그레이딩이 적용된 그대로) 파일로 내보낸다. 컬러 페이지여야 한다."""
         return bool(_call(self._project(), "ExportCurrentFrameAsStill", str(path), default=False))
 
     def goto(self, cut_id: str, at_start: bool = False) -> bool:
@@ -354,3 +360,18 @@ class ResolveSession:
         dur = int(_call(item, "GetDuration", default=1) or 1)
         tc = frames_to_tc(start if at_start else start + dur // 2, self._fps, self._drop)
         return bool(_call(self._timeline, "SetCurrentTimecode", tc, default=False))
+
+    def goto_frame(self, cut_id: str, offset: int = 0) -> bool:
+        """재생헤드를 컷 가운데에서 offset 프레임 떨어진 곳으로 (컷 안에서)."""
+        item = self._items.get(cut_id)
+        if item is None or self._timeline is None:
+            return False
+        start = int(_call(item, "GetStart", default=0))
+        dur = int(_call(item, "GetDuration", default=1) or 1)
+        frame = min(max(start + dur // 2 + int(offset), start), start + dur - 1)
+        return bool(_call(self._timeline, "SetCurrentTimecode", frames_to_tc(frame, self._fps, self._drop), default=False))
+
+    def set_node_enabled(self, cut_id: str, index: int, enabled: bool) -> bool:
+        item = self._items.get(cut_id)
+        graph = _call(item, "GetNodeGraph", default=None) if item is not None else None
+        return bool(graph and _call(graph, "SetNodeEnabled", int(index), bool(enabled), default=False))

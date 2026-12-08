@@ -565,33 +565,86 @@ def test_nodes_and_group_export(eng):
     assert all(items[c["id"]].GetColorGroup().GetName() == g0["name"] for c in members)
 
 
-def test_finish_matches_black_and_white_on_graded_stills(eng):
-    """마지막 다듬기: 스틸에서 블랙 · 화이트를 재고, 중앙값에서 조금 벗어난 컷만 TRIM 노드로 맞춘다."""
+def test_finish_pass_on_graded_stills(eng):
+    """마지막 다듬기: 스틸에서 재고, 기준에서 벗어난 컷만 TRIM 노드(CDL · LUT)로 맞춘다.
+    가짜 Resolve 의 TRIM 은 로그에서 동작하고 그 뒤에 출력 변환이 있다: 값이 화면을 얼마나 움직이는지는 재 봐야 안다."""
+    from balance.resolve import finish as fin
     from balance.resolve.mock import MockProject
     MockProject.finish_look = True
     try:
+        eng.session.resolve.page = "edit"
         eng.finish("run")
-        wait(lambda: eng.job is None and eng.last_finish is not None, 120)
+        wait(lambda: eng.job is None and eng.last_finish is not None, 240)
+        assert eng.session.resolve.page == "color"            # 스틸은 컬러 페이지에서만 나온다
         f = eng.last_finish
-        rows = f["rows"]
+        tg, rows = f["targets"], f["rows"]
         fixed = [r for r in rows if r["status"] == "fixed"]
-        assert f["black"] is not None and f["white"] is not None and len(rows) >= 20 and len(fixed) >= 3
-        for r in fixed:
-            # 맞춘 컷은 기준에 가까워졌다 (맞추려던 쪽만 본다)
+        did = lambda part: [r for r in fixed if part in r["did"]]          # noqa: E731
+        print("FIN", len(rows), len(fixed), {p: len(did(p)) for p in fin.PARTS}, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in tg.items()})
+        assert len(rows) >= 20 and all(len(did(p)) >= 2 for p in fin.PARTS)
+        for r in did("rolloff"):            # 기준보다 밝던 화이트가 목표 가까이로 내려왔다 (클리핑은 94% 까지만, 한 번에 12% 까지만)
+            goal = max(tg["white"], r["white"] - fin.ROLLOFF_MAX, fin.ROLLOFF_CLIP_MIN if r["white"] >= fin.WHITE_CLIP else 0)
+            assert r["after"]["white"] < r["white"] - 0.003 and abs(r["after"]["white"] - goal) < 0.035, (r["index"], r["white"], r["after"]["white"], goal)
+        for r in did("sat"):                # 센 색이 상한 가까이로 내려왔고, 지나치게 누르지 않았다
+            assert tg["sat"] * 0.90 < r["after"]["sat"] < min(r["sat"], tg["sat"] * 1.08), r
+        for r in did("tint"):               # 블랙의 색이 빠졌다
+            now = np.asarray(r["after"]["black_rgb"]) - r["after"]["black"]
+            was = np.asarray(r["black_rgb"]) - r["black"]
+            assert np.max(np.abs(now)) < max(0.003, 0.4 * np.max(np.abs(was))), (r["index"], was, now)
+        for r in did("levels"):
             if "black_far" not in r["why"] and "no_black" not in r["why"]:
-                assert abs(r["black_after"] - f["black"]) < max(0.005, 0.35 * abs(r["black"] - f["black"])), r
-            if not {"white_far", "white_clip"} & set(r["why"]):
-                assert abs(r["white_after"] - f["white"]) < max(0.008, 0.35 * abs(r["white"] - f["white"])), r
-            g = eng.session._items[r["id"]].graph
-            assert eng.session._items[r["id"]].cdls[g.labels.index("TRIM") + 1]["Slope"].startswith(f"{r['slope']:.6f}"[:6])
-        # 많이 다른 컷은 건드리지 않고 이유를 남긴다
+                assert abs(r["after"]["black"] - tg["black"]) < max(0.006, 0.4 * abs(r["black"] - tg["black"])), r
+        # 건드리지 않은 컷에는 이유가 있다
         assert any(r["status"] == "skip" and r["why"] for r in rows)
+        # LUT 는 실제 파일로 만들어져 TRIM 노드에 걸렸다
+        r0 = did("sat")[0]
+        it = eng.session._items[r0["id"]]
+        path = it.graph.luts[it.graph.labels.index("TRIM") + 1]
+        assert path.startswith("ShotBalance/SB_fin_s") and (eng.lut_root / path).is_file()
+        # 단계를 찾느라 만들었다가 쓰지 않은 LUT 는 남기지 않는다
+        on_disk = {q.name for q in (eng.lut_root / "ShotBalance").glob("SB_fin_*.cube")}
+        in_use = {x.graph.luts.get(x.graph.labels.index("TRIM") + 1, "").split("/")[-1] for x in eng.session._items.values() if "TRIM" in x.graph.labels} - {""}
+        assert on_disk == in_use, (on_disk - in_use, in_use - on_disk)
         s = eng.state()
         assert sum(1 for c in s["cuts"] if c["trim"]) == len(fixed)
+        # 다시 돌리면 이미 맞춘 컷은 거의 건드리지 않는다
+        eng.finish("run")
+        wait(lambda: eng.job is None and eng.last_finish is not f, 240)
+        again = [r for r in eng.last_finish["rows"] if r["status"] == "fixed"]
+        assert len(again) <= max(3, len(fixed) // 3), (len(again), len(fixed))
         eng.finish("reset")
         wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
-        r0 = fixed[0]
-        g = eng.session._items[r0["id"]].graph
-        assert eng.session._items[r0["id"]].cdls[g.labels.index("TRIM") + 1]["Slope"].split()[0] == "1.000000"
+        g = it.graph
+        assert it.cdls[g.labels.index("TRIM") + 1]["Slope"].split()[0] == "1.000000" and g.luts[g.labels.index("TRIM") + 1] == ""
+    finally:
+        MockProject.finish_look = False
+
+
+def test_grain_levels_follow_measured_noise(eng):
+    """그레인 맞추기: 그레이딩된 화면의 노이즈를 재서, 깨끗한 컷에는 센 그레인을, 거친 컷에는 약한 그레인을 켠다."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    items = eng.session._items
+    try:
+        for it in items.values():
+            if "Grain" in it.graph.labels and "Grain 2" not in it.graph.labels:
+                it.graph.labels += ["Grain 2", "Grain 3"]
+        eng.rescan()
+        wait(lambda: any("grain 3" in (c.get("labels") or []) for c in eng.cuts), 30)
+        eng.grain_auto()
+        wait(lambda: eng.job is None and eng.last_grain is not None, 240)
+        g = eng.last_grain
+        rows = g["rows"]
+        print("GRAIN", [round(v, 4) for v in g["grains"]], round(g["target"], 4), sorted({r["level"] for r in rows}))
+        assert len(rows) >= 20 and g["grains"][0] < g["grains"][1] < g["grains"][2]
+        assert all(abs(a - b) < 0.0012 for a, b in zip(g["grains"], (0.004, 0.008, 0.012)))      # 단계의 세기를 제대로 쟀다
+        lv = np.array([r["level"] for r in rows]); nz = np.array([r["noise"] for r in rows])
+        assert len(set(lv.tolist())) >= 2
+        assert nz[lv == lv.max()].mean() < nz[lv == lv.min()].mean()          # 깨끗한 컷일수록 센 그레인
+        before, after = np.std(nz), np.std([r["total"] for r in rows])
+        assert after < 0.6 * before                                           # 컷 사이의 질감 차이가 줄었다
+        for r in rows:                                                        # 한 컷에는 하나만 켜져 있다
+            en = items[r["id"]].graph.__dict__.get("enabled", {})
+            assert [en.get(i) for i in r["nodes"]] == [n == r["level"] for n in range(1, len(r["nodes"]) + 1)]
     finally:
         MockProject.finish_look = False

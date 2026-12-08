@@ -17,7 +17,11 @@ TESTS = (("neutral", (1.0, 1.0, 1.0)), ("gain", (2.0, 2.0, 2.0)), ("red", (1.5, 
 
 def _load(path) -> np.ndarray | None:
     import cv2
-    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    try:
+        # cv2.imread 는 Windows 에서 한글이 들어간 경로를 읽지 못한다. 바이트로 읽어 풀어 준다
+        img = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
+    except (OSError, ValueError, cv2.error):
+        img = None
     if img is None or img.ndim < 3:
         return None
     scale = 65535.0 if img.dtype == np.uint16 else 255.0

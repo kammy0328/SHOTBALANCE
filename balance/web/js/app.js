@@ -123,7 +123,8 @@ function renderBar() {
     btn.style.setProperty("--p", p);
     $("#progress").style.setProperty("--p", p);
     $("#match-label").textContent = job.cancel ? "멈추는 중" : job.kind === "models" ? (job.total > 2 ? `모델 받는 중 ${job.done}%` : "모델 받는 중")
-      : job.kind === "finish" ? `레벨 재는 중 ${job.done}/${job.total}`
+      : job.kind === "finish" ? `스틸 재는 중 ${job.done}/${job.total}`
+      : job.kind === "grain" ? `노이즈 재는 중 ${job.done}/${job.total}`
       : job.kind === "suggest" ? `같은 세팅 찾는 중 ${job.done}/${job.total}`
       : job.kind === "sync" ? `타임라인에 쓰는 중 ${job.done}/${job.total}` : `분석 중 ${job.done}/${job.total}`;
     btn.title = "누르면 멈춥니다";
@@ -796,34 +797,62 @@ function peopleAct(action) {
 }
 
 /* ────────────────────────────────────────────────────── 마지막 다듬기 */
-const FIN_WHY = { no_black: "화면에 블랙이 없음", black_far: "블랙이 많이 다름", white_far: "화이트가 많이 다름", white_clip: "화이트 클리핑", no_response: "노드가 반응하지 않음" };
+const FIN_WHY = { no_black: "화면에 블랙이 없음", black_far: "블랙이 많이 다름", white_far: "화이트가 많이 다름", white_clip: "화이트 클리핑",
+  tint_far: "블랙의 색이 큼 (조명색으로 봄)", no_response: "노드가 반응하지 않음" };
+const FIN_PART = { levels: "레벨", tint: "블랙 색", rolloff: "롤오프", sat: "채도" };
+const FIN_PARTS = [
+  ["levels", "블랙 · 화이트 레벨", "전체 중앙값에서 조금 벗어난 컷의 블랙과 화이트를 맞춥니다"],
+  ["tint", "블랙에 낀 색", "가장 어두운 곳에 낀 초록 · 마젠타 같은 색을 채널별로 뺍니다"],
+  ["rolloff", "하이라이트 롤오프", "기준보다 밝은 하이라이트를 미드톤은 그대로 두고 부드럽게 눌러 같은 높이에 닿게 합니다"],
+  ["sat", "채도 상한", "색이 유난히 센 컷에서 센 색만 부드럽게 누릅니다. 약한 색은 전혀 건드리지 않습니다"],
+];
 function finishPop() {
   const st = ui.st, s = st.settings, f = st.finish, pc = (v) => v == null ? "–" : (v * 100).toFixed(1);
+  const opt = ui.fin || (ui.fin = { parts: new Set(["levels", "tint", "rolloff", "sat"]), tint: "neutral", sat_top: 0.25 });
   const n = st.cuts.filter((c) => c.has_trim).length, wrote = st.cuts.filter((c) => c.trim).length;
   const rows = f ? f.rows.slice().sort((a, b) => a.index - b.index) : [];
-  const list = rows.map((r) => `<tr class="fin-${r.status}"><td>${F.pad2(r.index)}</td>
-    <td>${pc(r.black)}${r.status === "fixed" ? ` → ${pc(r.black_after)}` : ""}</td>
-    <td>${pc(r.white)}${r.status === "fixed" ? ` → ${pc(r.white_after)}` : ""}</td>
-    <td>${r.status === "fixed" ? "맞춤" : r.why.length ? r.why.map((w) => FIN_WHY[w] || w).join(", ") : "이미 맞음"}</td></tr>`).join("");
-  const p = h("div", "pop is-wide is-sug", `<h3>마지막 다듬기</h3>
-    <p class="pop-text">그레이딩이 끝난 화면을 Resolve 에서 컷마다 스틸로 뽑아 블랙과 화이트 레벨을 재고, 전체 중앙값에서 조금 벗어난 컷만 <b>${F.esc(s.trim_label)}</b> 노드로 맞춥니다. 블랙이 화면에 없거나 차이가 큰 컷은 다른 장면으로 보고 그대로 둡니다. 컷당 몇 초씩 걸리고, 그동안 재생헤드가 움직입니다.</p>
-    <div class="pop-row"><span>값을 쓸 노드<small>Grain 바로 앞에 두고 Gamma 는 기본값(Linear 아님)으로 둡니다. ${n}컷에 있음${wrote ? `, ${wrote}컷에 값을 씀` : ""}</small></span>
+  const tg = f ? f.targets : null;
+  const tintTxt = (t) => t ? ["R", "G", "B"].map((c, i) => `${c}${t[i] >= 0 ? "+" : "−"}${Math.abs(t[i] * 100).toFixed(2)}`).join(" ") : "–";
+  const cell = (r, k) => `${pc(r[k])}${r.status === "fixed" && r.after ? ` → ${pc(r.after[k])}` : ""}`;
+  const tintOf = (m) => m && m.black_rgb ? Math.max(...m.black_rgb.map((v) => Math.abs(v - m.black))) : null;
+  const list = rows.map((r) => `<tr class="fin-${r.status}"><td>${F.pad2(r.index)}</td><td>${cell(r, "black")}</td>
+    <td>${pc(tintOf(r))}${r.status === "fixed" && r.after ? ` → ${pc(tintOf(r.after))}` : ""}</td><td>${cell(r, "white")}</td><td>${cell(r, "sat")}</td>
+    <td>${[...(r.did || []).map((d) => FIN_PART[d]), ...r.why.map((w) => FIN_WHY[w] || w)].join(", ") || "이미 맞음"}</td></tr>`).join("");
+  const p = h("div", "pop is-wide is-sug is-fin", `<h3>마지막 다듬기</h3>
+    <p class="pop-text">그레이딩이 끝난 화면을 Resolve 에서 컷마다 스틸로 뽑아 재고, 기준에서 벗어난 컷만 <b>${F.esc(s.trim_label)}</b> 노드로 맞춥니다. 값이 화면을 얼마나 움직이는지는 컷마다 조금 움직여 보고 구합니다. 맞추는 컷은 스틸을 5~15장 뽑으므로 컷당 10~20초 걸리고, 그동안 재생헤드가 움직입니다.</p>
+    <div class="pop-row"><span>값을 쓸 노드<small>Grain 바로 앞에 두고 Gamma 는 기본값으로 둡니다. ${n}컷에 있음${wrote ? `, ${wrote}컷에 값을 씀` : ""}</small></span>
       <input type="text" data-set="trim_label" value="${F.esc(s.trim_label)}" maxlength="40" spellcheck="false" style="width:90px"></div>
-    <div class="people-actions" style="padding:0 12px 10px">
+    ${FIN_PARTS.map(([k, name, tip]) => `<label class="pop-row fin-part" title="${tip}"><span>${name}<small>${tip}</small></span><input type="checkbox" data-part="${k}"${opt.parts.has(k) ? " checked" : ""}></label>`).join("")}
+    <div class="pop-row"><span>블랙의 색을<small>룩에서 일부러 넣은 섀도 색이 있으면 "전체에 맞춤"을 고르세요${tg && tg.tint_seen ? `. 지금 전체의 블랙 색: ${tintTxt(tg.tint_seen)}` : ""}</small></span>
+      <div class="seg" id="fin-tint"><button data-v="neutral" class="${opt.tint === "neutral" ? "is-on" : ""}">무채색으로</button><button data-v="match" class="${opt.tint === "match" ? "is-on" : ""}">전체에 맞춤</button></div></div>
+    <div class="pop-row"><span>채도를 누를 컷<small>채도가 가장 센 컷부터 이만큼만 누릅니다</small></span>
+      <div class="seg" id="fin-sat">${[[0.1, "상위 10%"], [0.25, "25%"], [0.5, "50%"]].map(([v, t]) => `<button data-v="${v}" class="${opt.sat_top === v ? "is-on" : ""}">${t}</button>`).join("")}</div></div>
+    <div class="people-actions" style="padding:4px 12px 10px">
       <button class="btn is-solid" data-fin="run"${n ? "" : " disabled"}>재고 맞추기</button>
       <button class="btn" data-fin="measure"${n ? "" : " disabled"}>재기만 하기</button>
       <button class="tiny-btn" data-fin="reset"${wrote ? "" : " disabled"}>${F.esc(s.trim_label)} 값 지우기</button>
     </div>
-    ${f ? `<div class="pop-sep"></div><div class="pop-row"><span>기준<small>블랙 ${pc(f.black)}%, 화이트 ${pc(f.white)}% (화면 신호 기준)</small></span></div>
-      <div class="fin-table"><table><thead><tr><th>컷</th><th>블랙 %</th><th>화이트 %</th><th></th></tr></thead><tbody>${list}</tbody></table></div>` : ""}`);
+    ${f ? `<div class="pop-sep"></div><div class="pop-row"><span>기준 (화면 신호 %)<small>블랙 ${pc(tg.black)}, 화이트 ${pc(tg.white)}, 채도 상한 ${pc(tg.sat)}</small></span></div>
+      <div class="fin-table"><table><thead><tr><th>컷</th><th>블랙</th><th>블랙 색</th><th>화이트</th><th>채도</th><th></th></tr></thead><tbody>${list}</tbody></table></div>` : ""}`);
   p.addEventListener("click", (e) => {
+    const sg = e.target.closest("#fin-tint button, #fin-sat button");
+    if (sg) {
+      if (sg.parentElement.id === "fin-tint") opt.tint = sg.dataset.v; else opt.sat_top = Number(sg.dataset.v);
+      [...sg.parentElement.children].forEach((b) => b.classList.toggle("is-on", b === sg));
+      return;
+    }
     const b = e.target.closest("[data-fin]"); if (!b || b.disabled) return;
     const keys = selKeys();
+    if (b.dataset.fin !== "reset" && !opt.parts.size) { toast("맞출 것을 하나 이상 고르세요"); return; }
     closePop();
-    act("finish", { action: b.dataset.fin, keys: keys.length > 1 ? keys : null });
-    if (b.dataset.fin !== "reset") toast("Resolve 에서 컷마다 스틸을 뽑아 레벨을 잽니다. 끝날 때까지 Resolve 를 건드리지 마세요");
+    act("finish", { action: b.dataset.fin, keys: keys.length > 1 ? keys : null, parts: [...opt.parts], tint: opt.tint, sat_top: opt.sat_top });
+    if (b.dataset.fin !== "reset") toast("Resolve 에서 컷마다 스틸을 뽑아 잽니다. 끝날 때까지 Resolve 를 건드리지 마세요");
   });
-  p.addEventListener("change", (e) => { const i = e.target.closest("input[data-set]"); if (i) act("settings", { [i.dataset.set]: i.value }); });
+  p.addEventListener("change", (e) => {
+    const c = e.target.closest("input[data-part]");
+    if (c) { c.checked ? opt.parts.add(c.dataset.part) : opt.parts.delete(c.dataset.part); return; }
+    const i = e.target.closest("input[data-set]"); if (i) act("settings", { [i.dataset.set]: i.value });
+  });
   return p;
 }
 
@@ -833,6 +862,8 @@ function nodesPop() {
   const nNr = cuts.filter((c) => c.has_nr).length, nGr = cuts.filter((c) => c.has_grain).length;
   const meas = cuts.filter((c) => c.noise != null && c.has_nr).map((c) => c.noise).sort((a, b) => a - b);
   const todo = cuts.filter((c) => c.media_ok && c.noise == null).length;
+  const gl = s.grain_label.trim().toLowerCase(), gcount = (c) => (c.labels || []).filter((l) => l.startsWith(gl)).length;
+  const nGrN = cuts.filter((c) => gcount(c) > 0).length, nGrMax = Math.max(0, ...cuts.map(gcount)), gr = st.grain;
   const lo = meas.length ? meas[0] : 0, hi = meas.length ? meas[meas.length - 1] : 1;
   const mid = meas.length ? meas[Math.floor(meas.length / 2)] : 0;
   const row = (which, label, n) => `<div class="pop-row"><span>${which === "nr" ? "노이즈 리덕션" : "그레인"}<small>라벨 <input type="text" data-set="${which}_label" value="${F.esc(label)}" maxlength="40" spellcheck="false" style="width:74px"> , ${n}컷에 있음</small></span>
@@ -844,6 +875,11 @@ function nodesPop() {
     <div class="pop-row"><span>노이즈가 많은 컷만 NR 켜기<small id="nz-note"></small></span></div>
     ${meas.length >= 2 ? `<div class="strength" style="padding:0 12px 8px"><input type="range" id="nz-thr" min="0" max="1000" value="500" aria-label="노이즈 기준"><output id="nz-out"></output></div>
       <div class="pop-row"><span></span><button class="btn is-solid" id="nz-apply">이 기준으로 적용</button></div>` : ""}
+    <div class="pop-sep"></div>
+    <div class="pop-row"><span>그레인을 컷의 노이즈에 맞추기<small>라벨이 ${F.esc(s.grain_label)} (으)로 시작하는 노드를 세기별로 여러 개 두면(예: Grain, Grain 2, Grain 3. 뒤로 갈수록 세게) 컷마다 그레이딩된 화면의 노이즈를 재서 하나를 골라 켭니다. 깨끗한 컷에는 센 것을, 거친 컷에는 약한 것을 켜 전체 질감을 맞춥니다. 컷당 스틸 2장. ${nGrN}컷에 ${nGrMax}단계</small></span>
+      <button class="btn is-solid" id="grain-auto"${nGrN ? "" : " disabled"}>재고 맞추기</button></div>
+    ${gr ? `<div class="fin-table"><table><thead><tr><th>컷</th><th>원래 노이즈</th><th>그레인</th><th>합친 질감</th></tr></thead><tbody>${gr.rows.slice().sort((a, b) => a.index - b.index).map((r) => `<tr class="fin-fixed"><td>${F.pad2(r.index)}</td><td>${(r.noise * 1000).toFixed(1)}</td><td>${r.level ? r.level + "단계" : "없음"}</td><td>${(r.total * 1000).toFixed(1)}</td></tr>`).join("")}</tbody></table></div>
+      <div class="pop-row"><span><small>목표 ${(gr.target * 1000).toFixed(1)}, 단계별 세기 ${gr.grains.map((g) => (g * 1000).toFixed(1)).join(" / ")} (화면 신호 ‰)</small></span></div>` : ""}
     ${todo ? `<button class="pop-item" data-do="analyze-all">${icon("i-refresh")}아직 재지 않은 ${todo}컷의 노이즈 측정</button>` : ""}`);
   const thr = () => { const r = $("#nz-thr", p); const t = r ? Number(r.value) / 1000 : 0.5; return lo * Math.pow(hi / Math.max(lo, 1e-9), t); };
   const upd = () => {
@@ -864,6 +900,7 @@ function nodesPop() {
   p.addEventListener("click", (e) => {
     const b = e.target.closest("[data-node]");
     if (b) { const keys = selKeys(); act("nodes", { which: b.dataset.node, on: b.dataset.on === "1", keys: keys.length ? keys : null }); return; }
+    if (e.target.closest("#grain-auto")) { closePop(); act("grain/auto"); toast("컷마다 스틸을 두 장씩 뽑아 노이즈를 잽니다. 끝날 때까지 Resolve 를 건드리지 마세요"); return; }
     if (e.target.closest('[data-do="analyze-all"]')) { closePop(); act("analyze/all"); toast("모든 컷의 노이즈를 측정합니다"); }
   });
   p.addEventListener("change", (e) => { const i = e.target.closest("input[data-set]"); if (i) act("settings", { [i.dataset.set]: i.value }); });

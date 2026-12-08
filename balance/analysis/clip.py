@@ -216,12 +216,9 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
         edge_code: dict[int, np.ndarray] = {}
         for idx in (src_in, last):
             check()
-            if idx in codes:
-                edge_code[idx] = codes[idx]
-            elif idx == last and fast and idx != src_in:
-                edge_code[idx] = src.read_fast(idx, src_in, STAT_SIDE)[1]      # 롱GOP 는 끝에 가장 가까운 키프레임
-            else:
-                edge_code[idx] = src.read(idx, STAT_SIDE)
+            # 끝 프레임은 정확히 그 프레임을 읽는다 (롱GOP 에서는 조금 느리지만, 가까운 키프레임으로 대신하면
+            # 페이드 아웃과 컷 경계를 잘못 잰다)
+            edge_code[idx] = codes[idx] if idx in codes else src.read(idx, STAT_SIDE)
             if idx not in stats:
                 lins[idx] = spaces.to_dwg_linear(edge_code[idx], space)
                 stats[idx] = measure.frame_stats(lins[idx], edge_code[idx])
@@ -229,15 +226,33 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
         seq = sorted(stats)
         fade = {"in": 0, "out": 0}
         head_i, tail_i = src_in, last
+        def is_fade(edge: int, step: int) -> bool:
+            """어두운 처음/끝이 페이드인지 스트로브의 어두운 순간인지 가린다: 페이드는 몇 프레임에 걸쳐 차츰 밝아진다."""
+            lv = [stats[edge]["level"]]
+            for k in (2, 4):
+                j = edge + step * k
+                if not src_in <= j <= last:
+                    return False                      # 페이드라기엔 너무 짧은 컷
+                if j not in stats:
+                    check()
+                    code = src.read(j, STAT_SIDE)
+                    lin = spaces.to_dwg_linear(code, space)
+                    lv.append(measure.frame_stats(lin, code)["level"])
+                else:
+                    lv.append(stats[j]["level"])
+            return lv[1] < body - 1.0 and lv[0] <= lv[1] + 0.3 and lv[1] <= lv[2] + 0.3
+
         if stats[src_in]["level"] < body - FADE_DROP:
             head_i = next((i for i in seq if stats[i]["level"] >= body - FADE_BACK), seq[-1])
-            fade["in"] = int(head_i - src_in)
+            if is_fade(src_in, 1):
+                fade["in"] = int(head_i - src_in)
         if stats[last]["level"] < body - FADE_DROP:
             tail_i = next((i for i in reversed(seq) if stats[i]["level"] >= body - FADE_BACK), seq[0])
-            fade["out"] = int(last - tail_i)
+            if is_fade(last, -1):
+                fade["out"] = int(last - tail_i)
         if tail_i < head_i:
             head_i = tail_i = seq[len(seq) // 2]
-        if fade["in"] or fade["out"]:
+        if head_i != src_in or tail_i != last:
             keep = [i for i in sparse if head_i <= i <= tail_i]
             if keep:
                 sparse = keep
