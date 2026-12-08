@@ -400,6 +400,30 @@ class ResolveSession:
         frame = min(max(frame, start), start + dur - 1)
         return bool(_call(self._timeline, "SetCurrentTimecode", frames_to_tc(frame, self._fps, self._drop), default=False))
 
+    def read_lut(self, cut_id: str, node_label: str) -> str | None:
+        """라벨이 node_label 인 노드에 지금 걸린 LUT (소문자, '/' 구분, 없으면 ''). 노드가 없거나 읽을 수 없으면 None."""
+        item = self._items.get(cut_id)
+        if item is None:
+            return None
+        want = node_label.strip().lower()
+        index = next((i + 1 for i, lb in enumerate(self._node_labels(item)) if lb.strip().lower() == want), None)
+        if index is None:
+            return None
+        for target in (_call(item, "GetNodeGraph", default=None), item):
+            if not target:
+                continue
+            got = _call(target, "GetLUT", index, default=None)
+            if isinstance(got, str):
+                return got.replace("\\", "/").strip("/").lower()
+        return None
+
+    def node_labels(self, cut_id: str) -> list[str] | None:
+        """지금 Resolve 에 있는 노드 라벨 (소문자). 스캔한 뒤에 노드를 넣거나 빼도 맞는 번호를 쓰려고."""
+        item = self._items.get(cut_id)
+        if item is None:
+            return None
+        return [lb.strip().lower() for lb in self._node_labels(item)]
+
     def set_node_enabled(self, cut_id: str, index: int, enabled: bool) -> bool:
         item = self._items.get(cut_id)
         graph = _call(item, "GetNodeGraph", default=None) if item is not None else None

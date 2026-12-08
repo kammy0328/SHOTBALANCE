@@ -30,6 +30,9 @@
     </div>
 
     <div class="bar-actions">
+      <button class="node-tg" id="tg-nr" data-which="nr" title="NR 노드 켜기/끄기 (고른 컷, 없으면 전체)">NR</button>
+      <button class="node-tg" id="tg-grain" data-which="grain" title="Grain 노드 켜기/끄기 (고른 컷, 없으면 전체). 그레인 맞추기로 고른 단계는 기억합니다">Grain</button>
+      <span class="bar-gap"></span>
       <button class="icon-btn" id="btn-undo" title="되돌리기 (Ctrl+Z)" aria-label="되돌리기"><svg><use href="#i-undo"/></svg></button>
       <button class="icon-btn" id="btn-redo" title="다시 실행 (Ctrl+Shift+Z)" aria-label="다시 실행"><svg><use href="#i-redo"/></svg></button>
       <span class="bar-gap"></span>
@@ -38,6 +41,7 @@
       <button class="icon-btn" id="btn-settings" title="설정" aria-label="설정" aria-haspopup="dialog"><svg><use href="#i-sliders"/></svg></button>
       <button class="icon-btn" id="btn-help" title="단축키 (?)" aria-label="단축키"><svg><use href="#i-key"/></svg></button>
       <button class="apply-btn" id="btn-apply" hidden>Resolve 에 적용</button>
+      <button class="sync-btn" id="btn-sync" title="ShotBalance 의 값을 Resolve 에 다시 씁니다 (고른 컷, 없으면 다른 컷 전부)"><span class="sync-dot"></span><span id="sync-label">동기화됨</span></button>
       <button class="primary" id="btn-match">
         <span class="ring" aria-hidden="true"></span>
         <span class="primary-label" id="match-label">자동 매칭</span>
@@ -167,7 +171,28 @@
           <button class="wb-btn wb-w" data-temp="1" title="따뜻하게"><i></i>따뜻하게</button>
           <button class="wb-btn wb-m" data-tint="1" title="마젠타 쪽으로"><i></i>마젠타</button>
         </div>
+        <div class="wb-fine" role="group" aria-label="화이트밸런스 절반씩">
+          <span>절반씩</span>
+          <button class="wb-half hc" data-temp="-0.5" title="차갑게 (절반)"><i></i>차갑게</button>
+          <button class="wb-half hw" data-temp="0.5" title="따뜻하게 (절반)"><i></i>따뜻하게</button>
+          <button class="wb-half hg" data-tint="-0.5" title="그린 쪽으로 (절반)"><i></i>그린</button>
+          <button class="wb-half hm" data-tint="0.5" title="마젠타 쪽으로 (절반)"><i></i>마젠타</button>
+        </div>
         <div class="wb-note" id="wb-note"></div>
+      </section>
+
+      <section class="m-sat" id="m-con">
+        <div class="m-sub">
+          <span>대비 <small class="m-hint">피벗 0.336 (18% 그레이)</small></span>
+          <span class="sat-val num" id="con-val">100%</span>
+        </div>
+        <div class="steps steps-sm steps-4">
+          <button class="step" id="con-down" title="대비 5% 낮추기"><svg><use href="#i-minus"/></svg><span>5%</span></button>
+          <button class="step" id="con-down-h" title="대비 2.5% 낮추기"><svg><use href="#i-minus"/></svg><span>2.5%</span></button>
+          <button class="step" id="con-up-h" title="대비 2.5% 올리기"><svg><use href="#i-plus"/></svg><span>2.5%</span></button>
+          <button class="step" id="con-up" title="대비 5% 올리기"><svg><use href="#i-plus"/></svg><span>5%</span></button>
+        </div>
+        <div class="wb-note" id="con-note"></div>
       </section>
 
       <section class="m-sat" id="m-sat">
@@ -176,11 +201,41 @@
           <span class="sat-val num" id="sat-val">100%</span>
           <button class="switch" id="sw-sat" role="switch" aria-checked="true" aria-label="자동 채도 사용"><i></i></button>
         </div>
-        <div class="steps steps-sm">
-          <button class="step" id="sat-down" title="채도 낮추기 ( [ )"><svg><use href="#i-minus"/></svg><span>낮추기</span></button>
-          <button class="step" id="sat-up" title="채도 올리기 ( ] )"><svg><use href="#i-plus"/></svg><span>올리기</span></button>
+        <div class="steps steps-sm steps-4">
+          <button class="step" id="sat-down" title="채도 5% 낮추기 ( [ )"><svg><use href="#i-minus"/></svg><span>5%</span></button>
+          <button class="step" id="sat-down-h" title="채도 2.5% 낮추기"><svg><use href="#i-minus"/></svg><span>2.5%</span></button>
+          <button class="step" id="sat-up-h" title="채도 2.5% 올리기"><svg><use href="#i-plus"/></svg><span>2.5%</span></button>
+          <button class="step" id="sat-up" title="채도 5% 올리기 ( ] )"><svg><use href="#i-plus"/></svg><span>5%</span></button>
         </div>
         <div class="wb-note" id="sat-note"></div>
+      </section>
+
+      <section class="m-adj" id="m-tb" hidden>
+        <div class="m-sub">
+          <span>블랙 레벨 (TRIM) <small id="tb-scope"></small></span>
+          <span class="sat-val num" id="tb-val"></span>
+        </div>
+        <div class="steps steps-sm steps-4">
+          <button class="step" data-tb="-0.005" title="블랙 0.5% 내리기"><svg><use href="#i-minus"/></svg><span>0.5%</span></button>
+          <button class="step" data-tb="-0.0025" title="블랙 0.25% 내리기"><svg><use href="#i-minus"/></svg><span>0.25%</span></button>
+          <button class="step" data-tb="0.0025" title="블랙 0.25% 올리기"><svg><use href="#i-plus"/></svg><span>0.25%</span></button>
+          <button class="step" data-tb="0.005" title="블랙 0.5% 올리기"><svg><use href="#i-plus"/></svg><span>0.5%</span></button>
+        </div>
+        <div class="wb-note" id="tb-note"></div>
+      </section>
+
+      <section class="m-adj" id="m-adj" hidden>
+        <div class="m-sub">
+          <span>암부 디테일 <small id="adj-scope"></small></span>
+          <span class="sat-val num" id="adj-val"></span>
+        </div>
+        <div class="steps steps-sm steps-4">
+          <button class="step" data-adj="low" title="LOOK 이 뭉갠 블랙 근처를 약하게 펼칩니다">약하게</button>
+          <button class="step" data-adj="mid" title="보통">보통</button>
+          <button class="step" data-adj="high" title="세게 (노이즈도 함께 보입니다)">세게</button>
+          <button class="step" data-adj="reset" title="ADJ 에 건 암부 LUT 떼기">떼기</button>
+        </div>
+        <div class="wb-note" id="adj-note"></div>
       </section>
 
       <section class="m-actions" id="m-actions">

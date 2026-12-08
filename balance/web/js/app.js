@@ -96,6 +96,7 @@ function render() {
   if (ui.view === "edge") renderPairs(); else renderGrid();
   renderWedge();
   renderMeter();
+  renderAdj();
   if (!ui.entered && ui.st.cuts.length) {
     ui.entered = true;
     app.classList.add("is-entering");
@@ -115,6 +116,29 @@ function renderBar() {
   $("#btn-undo").disabled = !st.can_undo || !!st.job;
   $("#btn-redo").disabled = !st.can_redo || !!st.job;
   $("#btn-rescan").disabled = !c.project;
+  {
+    // Resolve 와 동기화: 값이 다르면 '동기화 하기'
+    const keys = selKeys(), pool = keys.length ? st.cuts.filter((x) => keys.includes(x.key)) : st.cuts;
+    const off = pool.filter((x) => x.sync && x.sync !== "ok");
+    const sb = $("#btn-sync");
+    sb.hidden = !c.project;
+    sb.classList.toggle("is-off", off.length > 0);
+    $("#sync-label").textContent = off.length ? `동기화 하기 · ${new Set(off.map((x) => x.key)).size}` : (keys.length ? "고른 컷 동기화됨" : "동기화됨");
+    sb.title = off.length
+      ? `Resolve 와 다른 컷 ${new Set(off.map((x) => x.key)).size}개: ${off.filter((x) => x.sync === "pending").length}컷은 아직 쓰지 않은 값, ${off.filter((x) => x.sync === "drift").length}컷은 Resolve 의 노드가 다름 (${[...new Set(off.flatMap((x) => x.drift || []))].join(" · ")}). 누르면 ShotBalance 의 값으로 맞춥니다`
+      : "Resolve 와 같습니다. 누르면 다시 확인합니다 (노출 값은 Resolve 에서 읽을 수 없어 ShotBalance 가 마지막으로 쓴 값과 견줍니다)";
+    sb.disabled = !!st.job;
+  }
+  for (const [id, has, on] of [["#tg-nr", "has_nr", "nr_on"], ["#tg-grain", "has_grain", "grain_on"]]) {
+    const b = $(id), keys = selKeys();
+    const pool = st.cuts.filter((x) => x[has] && (!keys.length || keys.includes(x.key)));
+    const n = pool.filter((x) => x[on]).length;
+    b.hidden = !st.cuts.some((x) => x[has]);
+    b.disabled = !c.project || !pool.length;
+    b.classList.toggle("is-on", pool.length > 0 && n === pool.length);
+    b.classList.toggle("is-mixed", n > 0 && n < pool.length);
+    b.title = `${b.dataset.which === "nr" ? "NR" : "Grain"}: ${keys.length ? `고른 ${pool.length}컷` : `전체 ${pool.length}컷`} 중 ${n}컷 켜짐. 누르면 ${n ? "끕니다" : "켭니다"}`;
+  }
   const qn = st.qc ? new Set(st.qc.issues.flatMap((i) => i.keys)).size : 0;
   $("#qc-count").hidden = !qn;
   $("#qc-count").textContent = qn;
@@ -359,6 +383,8 @@ function renderGrid() {
       const bad = c.qc.some((i) => i.level === "error");
       tags.push(["i-target", bad ? "t-err" : "t-warn", "검수: " + c.qc.map((i) => i.text).join(" / ")]);
     }
+    if (c.sync === "drift") tags.push(["i-unlink", "t-warn", `Resolve 의 ${(c.drift || []).join(" · ")} 노드가 ShotBalance 와 다릅니다. 우클릭 → 이 컷 동기화`]);
+    else if (c.sync === "pending" && !ui.st.settings.auto_apply) tags.push(["i-unlink", "", "아직 Resolve 에 쓰지 않은 값"]);
     if (c.locked) tags.push(["i-lock", "", "잠금"]);
     if (c.kind && F.KIND_ICON[c.kind]) tags.push([F.KIND_ICON[c.kind], "", F.KIND_LABEL[c.kind]]);
     if (c.fade && (c.fade.in || c.fade.out)) tags.push(["i-ramp", "", c.fade.in && c.fade.out ? "페이드 인 · 아웃" : c.fade.in ? "페이드 인" : "페이드 아웃"]);
@@ -733,7 +759,21 @@ function renderMeter() {
     ss.setAttribute("aria-checked", String(!!one.total.use_sat));
     ss.disabled = !hasSat || one.excluded || one.locked || !st.settings.sat_enabled || !one.total.use_exp;
   }
-  $("#sat-down").disabled = $("#sat-up").disabled = allLocked;
+  $("#sat-down").disabled = $("#sat-up").disabled = $("#sat-down-h").disabled = $("#sat-up-h").disabled = allLocked;
+  {
+    // 대비: EXPOSURE 다음, 채도 앞 (MATCH 노드의 LUT 안에서 대비 → 채도)
+    let cv = 1, cMixed = false;
+    if (groupMode) cv = Math.pow(2, (g.intent && g.intent.con) || 0);
+    else { const vs = cuts.map((c) => c.total.con || 1); cv = vs[0]; cMixed = Math.max(...vs) - Math.min(...vs) > 0.004; }
+    $("#con-val").textContent = cMixed ? "여러 값" : groupMode ? F.percent(cv, true) : F.percent(cv);
+    $("#con-val").classList.toggle("is-zero", !cMixed && Math.abs(cv - 1) < 0.004);
+    ["#con-down", "#con-up", "#con-down-h", "#con-up-h"].forEach((id) => { $(id).disabled = allLocked; });
+    let cn = groupMode ? "그룹 전체에 더하는 값" : "18% 그레이는 그대로, 밝기만 벌리거나 모읍니다. 채도는 변하지 않습니다";
+    if (one && !one.match_node && Math.abs((one.total.con || 1) - 1) > 0.004) cn = `<span class="is-warn">${F.esc(st.settings.match_label)} 노드가 없어 대비는 Resolve 에 쓰지 못합니다</span>`;
+    $("#con-note").innerHTML = cn;
+  }
+  $$(".wb-half").forEach((b) => { b.disabled = allLocked; });
+  renderAdj();
   let sn = "";
   if (hasSat) sn = `<i class="conf" data-c="${one.auto.sat_conf}" title="${F.CONF[one.auto.sat_conf]}"></i><span>자동: 카메라 ${F.esc(one.auto.cam)} 를 기준 카메라에 맞춤 ${F.percent(one.auto.sat)}${one.total.use_sat ? "" : " (적용 안 함)"}</span>`;
   else if (one && hasAuto(one) && one.auto.sat_method === "ref" && one.auto.cam) sn = `<span>기준 카메라 ${F.esc(one.auto.cam)}</span>`;
@@ -1120,6 +1160,47 @@ function stepSize(ev) {
   return ev && (ev.ctrlKey || ev.metaKey) ? s.exp_coarse : ev && ev.shiftKey ? s.exp_fine : s.exp;
 }
 
+/* 암부 디테일: 지금 고른 범위(컷 / 그룹 전체)의 ADJ 가 있는 컷 */
+function adjKeys() {
+  const m = mode();
+  let cuts = m === "group" ? ui.st.cuts.filter((c) => c.group === activeGroup().id) : m === "cut" ? selCuts() : [];
+  return [...new Set(cuts.filter((c) => c.has_adj).map((c) => c.key))];
+}
+function tbKeys() {
+  const m = mode();
+  const cuts = m === "group" ? ui.st.cuts.filter((c) => c.group === activeGroup().id) : m === "cut" ? selCuts() : [];
+  return [...new Set(cuts.filter((c) => c.has_trim).map((c) => c.key))];
+}
+function renderTb() {
+  const st = ui.st, sec = $("#m-tb");
+  if (!sec) return;
+  const m = mode();
+  sec.hidden = !st.cuts.some((c) => c.has_trim) || m === "none";
+  if (sec.hidden) return;
+  const keys = tbKeys(), cuts = st.cuts.filter((c) => keys.includes(c.key));
+  $("#tb-scope").textContent = m === "group" ? `그룹 ${keys.length}컷` : keys.length > 1 ? `${keys.length}컷` : "";
+  const vs = cuts.map((c) => c.trim_black || 0), same = vs.length && Math.max(...vs) - Math.min(...vs) < 1e-5;
+  $("#tb-val").textContent = !vs.length ? "–" : same ? `${vs[0] >= 0 ? "+" : "−"}${Math.abs(vs[0] * 100).toFixed(2)}%` : "컷마다 다름";
+  $$("#m-tb [data-tb]").forEach((b) => { b.disabled = !keys.length || !!st.job; });
+  $("#tb-note").textContent = !keys.length ? `고른 컷에 ${st.settings.trim_label} 노드가 없습니다`
+    : `어두운 쪽만 움직이고 미드톤은 그대로입니다. ${m === "group" ? "그룹의 모든 컷에 같은 양을 더합니다" : "고른 컷에 더합니다"}`;
+}
+function renderAdj() {
+  renderTb();
+  const st = ui.st, sec = $("#m-adj");
+  if (!sec) return;
+  const any = st.cuts.some((c) => c.has_adj), m = mode();
+  sec.hidden = !any || m === "none";
+  if (sec.hidden) return;
+  const keys = adjKeys(), cuts = st.cuts.filter((c) => keys.includes(c.key)), on = cuts.filter((c) => c.adj);
+  $("#adj-scope").textContent = m === "group" ? `그룹 ${keys.length}컷` : keys.length > 1 ? `${keys.length}컷` : "";
+  const lv = { low: "약하게", mid: "보통", high: "세게" };
+  const ss = new Set(on.map((c) => c.adj.strength));
+  $("#adj-val").textContent = !on.length ? "없음" : on.length < cuts.length ? `${on.length}/${cuts.length}컷` : ss.size === 1 ? lv[[...ss][0]] || "" : "여러 값";
+  $$("#m-adj [data-adj]").forEach((b) => { b.disabled = !keys.length || !!st.job || (b.dataset.adj === "reset" && !on.length); });
+  $("#adj-note").textContent = !keys.length ? `고른 컷에 ${st.settings.adj_label} 노드가 없습니다` : `${st.settings.look_label} 앞 ${st.settings.adj_label} 노드에 겁니다. 컷당 스틸 3장`;
+}
+
 function intent(delta) {
   const m = mode();
   if (m === "none") return;
@@ -1127,12 +1208,19 @@ function intent(delta) {
   return act("intent", { scope: "cut", keys: selKeys(), ...delta });
 }
 
-function satNudge(dir, ev) {
-  const b = $(dir > 0 ? "#sat-up" : "#sat-down");
+function satNudge(dir, ev, half = false) {
+  const b = $(dir > 0 ? (half ? "#sat-up-h" : "#sat-up") : (half ? "#sat-down-h" : "#sat-down"));
   if (b.disabled || mode() === "none") return;
   flash(b, "is-down", 130);
-  const k = ev && (ev.ctrlKey || ev.metaKey) ? 4 : ev && ev.shiftKey ? 0.4 : 1;      // 20% / 2% / 5%
+  const k = half ? 0.5 : ev && (ev.ctrlKey || ev.metaKey) ? 4 : ev && ev.shiftKey ? 0.4 : 1;      // 2.5% / 20% / 2% / 5%
   intent({ sat: dir * k * ui.st.steps.sat });
+}
+
+function conNudge(dir, half) {
+  const b = $(dir > 0 ? (half ? "#con-up-h" : "#con-up") : (half ? "#con-down-h" : "#con-down"));
+  if (b.disabled || mode() === "none") return;
+  flash(b, "is-down", 130);
+  intent({ con: dir * (half ? 0.5 : 1) * ui.st.steps.sat });             // 5% · 2.5% (채도와 같은 단위: log2(1.05))
 }
 
 function nudge(dir, ev) {
@@ -1265,6 +1353,7 @@ function settingsPop() {
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
     <button class="pop-item" data-do="finish" title="그레이딩을 끝낸 뒤, 컷마다 조금씩 다른 블랙 · 화이트 레벨을 TRIM 노드로 맞춥니다">${icon("i-ring")}마지막 다듬기 (블랙 · 화이트)</button>
+    <button class="pop-item" data-do="reset-all">${icon("i-undo")}타임라인 전체 초기화…</button>
     <button class="pop-item" data-do="node-guide">${icon("i-layers")}노드 구성 보기 · 점검</button>
     <button class="pop-item" data-do="shadow" title="필름 룩(LOOK) 이 뭉개는 블랙 근처를 ADJ 노드에서 미리 펼칩니다">${icon("i-wave")}암부 디테일 (ADJ)</button>
     <button class="pop-item" data-do="nodes">${icon("i-layers")}NR · Grain 노드 켜기/끄기</button>
@@ -1307,6 +1396,95 @@ function timelinesPop() {
   return p;
 }
 
+/* ────────────────────────────────────────────────────── 복사 · 붙여넣기 */
+function copyCut() {
+  const cuts = selCuts();
+  if (!cuts.length) return toast("값을 복사할 컷을 고르세요");
+  const c = cuts.find((x) => x.id === ui.anchor) || cuts[0];
+  act("copy", { key: c.key });
+}
+
+function pasteCut(opts = {}) {
+  const keys = selKeys();
+  if (!ui.st.clipboard) return toast("먼저 컷을 고르고 Ctrl+C 로 복사하세요");
+  if (!keys.length) return toast("붙여 넣을 컷을 고르세요");
+  act("paste", { keys, mode: opts.mode || "result", parts: opts.parts || null });
+}
+
+const PASTE_PARTS = [["exposure", "노출 · 화이트밸런스"], ["sat", "채도"], ["trim", "마지막 다듬기 (TRIM)"], ["adj", "암부 디테일 (ADJ)"], ["nodes", "NR · 그레인 켜짐"]];
+function pastePop() {
+  const cb = ui.st.clipboard, opt = ui.paste || (ui.paste = { mode: "result", parts: new Set(["exposure", "sat", "trim", "adj"]) });
+  const n = selKeys().length;
+  const p = h("div", "pop", `<h3>골라서 붙여넣기</h3>
+    <p class="pop-text">${cb ? `${F.pad2(cb.index)}번 컷(${F.esc(cb.name)})의 값을 고른 ${n}컷에 붙여 넣습니다.` : "먼저 컷을 고르고 Ctrl+C 로 복사하세요."}</p>
+    <div class="pop-row"><span>무엇을<small>값 그대로: 결과가 원본 컷과 똑같습니다 (붙인 컷은 잠김). 손으로 바꾼 값만: 자동 매칭은 그대로 두고 밝게 · 따뜻하게 · 채도 조정만</small></span>
+      <div class="seg" id="ps-mode"><button data-v="result" class="${opt.mode === "result" ? "is-on" : ""}">값 그대로</button><button data-v="intent" class="${opt.mode === "intent" ? "is-on" : ""}">손으로 바꾼 값만</button></div></div>
+    ${PASTE_PARTS.map(([k, t]) => `<label class="pop-row fin-part"><span>${t}${k === "trim" && cb && !cb.has_trim ? "<small>복사한 컷에 없음 (붙이면 지워짐)</small>" : ""}${k === "adj" && cb && !cb.has_adj ? "<small>복사한 컷에 없음 (붙이면 지워짐)</small>" : ""}</span><input type="checkbox" data-pp="${k}"${opt.parts.has(k) ? " checked" : ""}></label>`).join("")}
+    <div class="people-actions" style="padding:4px 12px 10px"><button class="btn is-solid" id="ps-run"${cb && n ? "" : " disabled"}>붙여넣기</button></div>`);
+  p.addEventListener("click", (e) => {
+    const m = e.target.closest("#ps-mode button");
+    if (m) { opt.mode = m.dataset.v; [...m.parentElement.children].forEach((b) => b.classList.toggle("is-on", b === m)); return; }
+    if (e.target.closest("#ps-run")) {
+      if (!opt.parts.size) return toast("붙여 넣을 것을 하나 이상 고르세요");
+      closePop(); pasteCut({ mode: opt.mode, parts: [...opt.parts] });
+    }
+  });
+  p.addEventListener("change", (e) => { const c = e.target.closest("input[data-pp]"); if (c) c.checked ? opt.parts.add(c.dataset.pp) : opt.parts.delete(c.dataset.pp); });
+  return p;
+}
+
+/* 우클릭: 브라우저(웹뷰) 기본 메뉴(이미지 복사 등) 대신 ShotBalance 메뉴 */
+function cutMenu(x, y) {
+  closeMenu();
+  const cuts = selCuts(), cb = ui.st.clipboard, one = cuts.length === 1;
+  const mac = /mac/i.test(navigator.platform || navigator.userAgent), K = mac ? "⌘" : "Ctrl+", S = mac ? "⇧" : "Shift+";
+  const items = [
+    ["copy", "값 복사", K + "C", !one],
+    ["paste", cb ? `${F.pad2(cb.index)}번 값 붙여넣기` : "값 붙여넣기", K + "V", !cb || !cuts.length],
+    ["paste-pick", "골라서 붙여넣기…", mac ? S + K + "V" : K + S + "V", !cb || !cuts.length],
+    null,
+    ["lock", cuts.every((c) => c.locked) ? "잠금 풀기" : "잠금", "L", !cuts.length],
+    ["exclude", cuts.every((c) => c.excluded) ? "매칭에 다시 넣기" : "매칭에서 제외", "X", !cuts.length],
+    null,
+    ["sync", cuts.length > 1 ? `고른 ${cuts.length}컷 동기화` : (cuts[0] && cuts[0].sync !== "ok" ? "이 컷 동기화 (Resolve 와 다름)" : "이 컷 동기화"), "", !cuts.length],
+    ["reset", cuts.length > 1 ? `고른 ${cuts.length}컷 초기화…` : "이 컷 초기화…", "", !cuts.length],
+  ];
+  const m = h("div", "ctx-menu", items.map((it) => it ? `<button data-cm="${it[0]}"${it[3] ? " disabled" : ""}><span>${it[1]}</span><kbd>${it[2]}</kbd></button>` : "<hr>").join(""));
+  document.body.appendChild(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, innerWidth - r.width - 6) + "px";
+  m.style.top = Math.min(y, innerHeight - r.height - 6) + "px";
+  ui.menu = m;
+  m.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-cm]"); if (!b || b.disabled) return;
+    closeMenu();
+    const d = b.dataset.cm;
+    if (d === "copy") copyCut();
+    else if (d === "paste") pasteCut();
+    else if (d === "paste-pick") openPop($("#btn-settings"), pastePop(), "paste");
+    else if (d === "lock") toggleFlag("locked");
+    else if (d === "exclude") toggleFlag("excluded");
+    else if (d === "reset") openPop($("#btn-settings"), resetPop(false), "reset");
+    else if (d === "sync") act("resolve/sync", { keys: selKeys() });
+  });
+}
+function closeMenu() { if (ui.menu) { ui.menu.remove(); ui.menu = null; } }
+
+/* 초기화: 고른 컷 또는 타임라인 전체 */
+function resetPop(whole) {
+  const n = whole ? ui.st.cuts.length : selKeys().length;
+  const p = h("div", "pop", `<h3>${whole ? "타임라인 전체 초기화" : `고른 ${n}컷 초기화`}</h3>
+    <p class="pop-text">Resolve 의 EXPOSURE · MATCH · TRIM · ADJ 노드에도 바로 씁니다. <b>Ctrl+Z</b> 로 되돌릴 수 있습니다 (노드도 함께).</p>
+    <button class="pop-item" data-rs="values">${icon("i-undo")}<span><b>보정값만 초기화</b><small>손으로 바꾼 값 · 잠금 · 붙여넣은 값 · 마지막 다듬기 · 암부 디테일을 지웁니다. 그룹과 자동 매칭은 그대로${whole ? ". 그룹 전체에 준 조정도 지웁니다" : ""}</small></span></button>
+    <button class="pop-item" data-rs="all">${icon("i-ban")}<span><b>처음 상태로</b><small>${whole ? "위에 더해 그룹을 모두 지우고 자동 매칭 값도 지웁니다. 모든 컷이 보정 없음이 됩니다" : "위에 더해 그룹에서 빼고 자동 매칭 값도 지웁니다. 이 컷은 보정 없음이 됩니다"}</small></span></button>`);
+  p.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-rs]"); if (!b) return;
+    closePop();
+    act("reset", { keys: whole ? null : selKeys(), level: b.dataset.rs });
+  });
+  return p;
+}
+
 function helpPop() {
   const row = (keys, text) => `<span>${keys.map((k) => `<kbd>${k}</kbd>`).join("")}</span><span>${text}</span>`;
   return h("div", "pop is-wide", `<h3>단축키</h3><div class="keys">
@@ -1325,6 +1503,9 @@ function helpPop() {
     ${row(["B"], "경계 리뷰: 컷이 바뀌는 지점의 앞뒤 프레임 보기")}
     ${row(["\\"], "누르고 있는 동안 촬영본 보기")}
     ${row(["Ctrl", "Z"], "되돌리기. Shift 를 더하면 다시 실행")}
+    ${row(["Ctrl", "C"], "고른 컷의 값 복사 (Mac 은 ⌘)")}
+    ${row(["Ctrl", "V"], "고른 컷에 값 붙여넣기: 결과가 똑같아집니다 (붙인 컷은 잠김)")}
+    ${row(["Ctrl", "Shift", "V"], "골라서 붙여넣기 (노출 · 채도 · TRIM · ADJ · NR/그레인, 손으로 바꾼 값만)")}
   </div>`);
 }
 
@@ -1437,6 +1618,17 @@ function wire() {
   $("#btn-undo").addEventListener("click", () => act("undo"));
   $("#btn-redo").addEventListener("click", () => act("redo"));
   $("#btn-rescan").addEventListener("click", () => { act("rescan"); toast("타임라인을 다시 읽습니다"); });
+  $("#btn-sync").addEventListener("click", () => {
+    const keys = selKeys(), pool = keys.length ? ui.st.cuts.filter((x) => keys.includes(x.key)) : ui.st.cuts;
+    if (pool.some((x) => x.sync !== "ok")) act("resolve/sync", { keys: keys.length ? keys : null });
+    else { act("resolve/check", { keys: keys.length ? keys : null }); toast("Resolve 의 노드를 다시 확인합니다"); }
+  });
+  // 창으로 돌아올 때 Resolve 에서 바뀐 것이 있는지 확인한다 (10초에 한 번까지)
+  window.addEventListener("focus", () => {
+    if (!ui.st || !ui.st.conn.project || ui.st.job || Date.now() - (ui.syncAt || 0) < 10000) return;
+    ui.syncAt = Date.now();
+    act("resolve/check", {});
+  });
   $("#btn-qc").addEventListener("click", (e) => openPop(e.currentTarget, qcPop(), "qc"));
   $("#seg-src").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
@@ -1473,6 +1665,7 @@ function wire() {
     else if (d === "finish") { openPop($("#btn-settings"), finishPop(), "finish"); }
     else if (d === "nodes") { openPop($("#btn-settings"), nodesPop(), "nodes"); }
     else if (d === "shadow") { openPop($("#btn-settings"), shadowPop(), "shadow"); }
+    else if (d === "reset-all") { openPop($("#btn-settings"), resetPop(true), "reset"); }
     else if (d === "rewrite") { closePop(); act("apply", { force: true }); }
     else if (d === "check") { closePop(); const ks = selKeys(); if (ks.length === 1) act("check", { key: ks[0] }); else toast("점검할 컷을 하나만 고르세요"); }
     else if (d === "timelines") openPop($("#btn-settings"), timelinesPop(), "timelines");
@@ -1523,6 +1716,31 @@ function wire() {
   $("#sw-sat").addEventListener("click", () => { const c = selCuts()[0]; if (c) act("cut", { keys: [c.key], use_sat: !c.total.use_sat }); });
   hold($("#sat-up"), (e) => satNudge(1, e));
   hold($("#sat-down"), (e) => satNudge(-1, e));
+  hold($("#sat-up-h"), (e) => satNudge(1, e, true));
+  hold($("#con-up"), () => conNudge(1, false));
+  hold($("#con-down"), () => conNudge(-1, false));
+  hold($("#con-up-h"), () => conNudge(1, true));
+  hold($("#con-down-h"), () => conNudge(-1, true));
+  hold($("#sat-down-h"), (e) => satNudge(-1, e, true));
+  $$(".wb-half").forEach((b) => hold(b, () => intent(b.dataset.temp ? { temp: +b.dataset.temp } : { tint: +b.dataset.tint })));
+  // 헤더의 NR · Grain: 고른 컷(없으면 전체)에서 켜져 있는 것이 하나라도 있으면 끄고, 아니면 켠다
+  $$(".node-tg").forEach((b) => b.addEventListener("click", () => {
+    const which = b.dataset.which, keys = selKeys();
+    const pool = ui.st.cuts.filter((c) => (which === "nr" ? c.has_nr : c.has_grain) && (!keys.length || keys.includes(c.key)));
+    if (!pool.length) return toast(`${which === "nr" ? ui.st.settings.nr_label : ui.st.settings.grain_label} 노드가 있는 컷이 없습니다`);
+    const anyOn = pool.some((c) => (which === "nr" ? c.nr_on : c.grain_on));
+    act("nodes", { which, on: !anyOn, keys: keys.length ? keys : null });
+  }));
+  // TRIM 블랙 레벨: 컷 · 그룹 단위로
+  $$("#m-tb [data-tb]").forEach((b) => hold(b, () => { const keys = tbKeys(); if (keys.length) act("trim/black", { keys, delta: +b.dataset.tb }); }));
+  // 암부 디테일: 컷 · 그룹 단위로 바로
+  $$("#m-adj [data-adj]").forEach((b) => b.addEventListener("click", () => {
+    const keys = adjKeys();
+    if (!keys.length) return;
+    const v = b.dataset.adj;
+    act("shadow", v === "reset" ? { action: "reset", keys } : { action: "run", keys, strength: v, top: (ui.sh && ui.sh.top) || 0.30 });
+    if (v !== "reset") toast(`${keys.length}컷: ${ui.st.settings.look_label} 을 잠깐 끄고 켜며 스틸을 뽑습니다. 끝날 때까지 Resolve 를 건드리지 마세요`);
+  }));
   $("#btn-reset-intent").addEventListener("click", () => intent({ reset: true }));
   $("#act-ref").addEventListener("click", () => toggleFlag("ref"));
   $("#act-lock").addEventListener("click", () => toggleFlag("locked"));
@@ -1570,14 +1788,31 @@ function wire() {
   });
 
   // 키보드
+  // 우클릭: 웹뷰 기본 메뉴(이미지 복사 · 다시 불러오기 등)를 띄우지 않는다. 글을 쓰는 칸에서만 기본 메뉴(붙여넣기 등)를 둔다
+  document.addEventListener("contextmenu", (e) => {
+    const tag = (e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea") return;
+    e.preventDefault();
+    const el = e.target.closest(".cut");
+    if (!el || !ui.st) return closeMenu();
+    if (!ui.sel.has(el.dataset.id)) { ui.sel = new Set([el.dataset.id]); ui.anchor = el.dataset.id; afterSelect(); }
+    cutMenu(e.clientX, e.clientY);
+  });
+  document.addEventListener("pointerdown", (e) => { if (ui.menu && !e.target.closest(".ctx-menu")) closeMenu(); }, true);
+  window.addEventListener("blur", closeMenu);
+  // 썸네일을 끌어 이미지로 내보내지 않게 (드래그는 컷 옮기기에만)
+  document.addEventListener("dragstart", (e) => { if (e.target.tagName === "IMG" || e.target.tagName === "CANVAS") e.preventDefault(); }, true);
   document.addEventListener("keydown", (e) => {
     if (!ui.st) return;
+    if (e.key === "Escape" && ui.menu) { closeMenu(); return; }
     const tag = (e.target.tagName || "").toLowerCase();
     if (e.key === "Escape") { if (ui.pop) return closePop(); if (tag === "input") return e.target.blur(); if (ui.sel.size) { ui.sel.clear(); afterSelect(); } return; }
     if (tag === "input" || tag === "select" || tag === "textarea") return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); return act(e.shiftKey ? "redo" : "undo"); }
     if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); return act("redo"); }
+    if (mod && e.key.toLowerCase() === "c") { e.preventDefault(); return copyCut(); }
+    if (mod && e.key.toLowerCase() === "v") { e.preventDefault(); return e.shiftKey ? openPop($("#btn-settings"), pastePop(), "paste") : pasteCut(); }
     if (mod && e.key.toLowerCase() === "a") { e.preventDefault(); ui.sel = new Set(visibleCuts().map((c) => c.id)); return afterSelect(); }
     switch (e.key) {
       case "ArrowRight": e.preventDefault(); return ui.view === "edge" ? movePair(1) : move(1, e);

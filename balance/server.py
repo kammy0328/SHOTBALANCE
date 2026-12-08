@@ -78,7 +78,7 @@ def _actions(engine: Engine, quit_cb):
         "cancel": lambda d: engine.cancel(),
         "intent": lambda d: engine.intent(d.get("scope", "cut"), d.get("keys"), d.get("group"),
                                           float(d.get("exp", 0)), float(d.get("temp", 0)), float(d.get("tint", 0)),
-                                          float(d.get("sat", 0)), bool(d.get("reset"))),
+                                          float(d.get("sat", 0)), bool(d.get("reset")), float(d.get("con", 0))),
         "cut": lambda d: engine.set_cut(list(d.get("keys", [])), locked=d.get("locked"), excluded=d.get("excluded"),
                                         use_exp=opt(d, "use_exp"), use_wb=opt(d, "use_wb"),
                                         use_black=opt(d, "use_black"), use_sat=opt(d, "use_sat"),
@@ -94,6 +94,12 @@ def _actions(engine: Engine, quit_cb):
                                           (float(d["floor"]) if d.get("floor") is not None else None)),
         "shadow": lambda d: engine.shadow(str(d.get("action", "run")), d.get("keys"), str(d.get("strength", "mid")),
                                           float(d.get("top", 0.30))),
+        "trim/black": lambda d: engine.trim_black(d.get("keys"), float(d.get("delta", 0))),
+        "resolve/sync": lambda d: engine.sync(d.get("keys")),
+        "resolve/check": lambda d: engine.check_sync(d.get("keys")),
+        "reset": lambda d: engine.reset_cuts(d.get("keys"), str(d.get("level", "values"))),
+        "copy": lambda d: engine.copy_cut(str(d.get("key", ""))),
+        "paste": lambda d: engine.paste_cut(d.get("keys"), str(d.get("mode", "result")), d.get("parts")),
         "qc": lambda d: engine.qc(d.get("keys"), str(d.get("strict", "normal"))),
         "thumbs/resolve": lambda d: engine.grab_thumbs(d.get("keys")),
         "thumbs/reload": lambda d: engine.reload_thumbs(d.get("keys")),
@@ -290,11 +296,19 @@ class AppServer:
                     if not alive and trusted:
                         gone = gone or now
                         if now - gone > 1.5:
+                            print("앱 창이 닫혀 끝냅니다", flush=True)
                             break        # 창이 닫혔다
                 if self.hub.count:
                     continue
+                if proc is not None and trusted and proc.poll() is None:
+                    # 앱 창이 떠 있는 동안에는 연결이 잠깐 끊겨도 끝내지 않는다. Mac 에서 창이 Resolve 뒤로 가거나
+                    # 화면이 잠들면 브라우저가 연결을 멈추는데, 예전에는 이것을 창이 닫힌 것으로 보고 8초 뒤에 끝났다
+                    continue
                 if self.hub.ever:
-                    if idle_exit and now - self.hub.last_seen > idle_exit:
+                    # 앱 창이 아닌 기본 브라우저(사파리 등)로 열었으면 탭이 뒤로 가도 끝내지 않도록 오래 기다린다
+                    limit = idle_exit if proc is not None else max(idle_exit or 0, 1800.0)
+                    if idle_exit and now - self.hub.last_seen > limit:
+                        print(f"UI 연결이 {limit:.0f}초 동안 없어 끝냅니다", flush=True)
                         break
                 elif idle_exit and now - t0 > startup:
                     break

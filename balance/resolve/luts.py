@@ -30,20 +30,21 @@ def master_dir() -> Path:
     return Path("/opt/resolve/LUT")
 
 
-def rel_path(sat: float, density: float) -> str:
+def rel_path(sat: float, density: float, con: float = 1.0) -> str:
     """SetLUT 에 넘기는 경로. 구분자는 Resolve 가 GetLUT 으로 돌려주는 형태(/)에 맞춘다."""
-    return f"{SUBDIR}/{lut.lut_name(sat, density)}"
+    return f"{SUBDIR}/{lut.lut_name(sat, density, con)}"
 
 
-def ensure(root: Path, sat: float, density: float) -> tuple[str, bool]:
+def ensure(root: Path, sat: float, density: float, con: float = 1.0) -> tuple[str, bool]:
     """(상대 경로, 이번에 새로 만들었는지). 폴더에 쓸 수 없으면 OSError."""
-    rel = rel_path(sat, density)
-    path = root / SUBDIR / lut.lut_name(sat, density)
+    rel = rel_path(sat, density, con)
+    path = root / SUBDIR / lut.lut_name(sat, density, con)
     if path.is_file() and path.stat().st_size > 1000:
         return rel, False
     path.parent.mkdir(parents=True, exist_ok=True)
     s, d = lut.quantize(sat, density)
-    text = lut.cube_text(lut.build(s, d), f"ShotBalance saturation {s:.2f} density {d:.2f} (DaVinci WG/Intermediate)")
+    c = lut.quantize_con(con)
+    text = lut.cube_text(lut.build(s, d, con=c), f"ShotBalance contrast {c:.2f} (pivot {lut.PIVOT}) saturation {s:.2f} density {d:.2f} (DaVinci WG/Intermediate)")
     tmp = path.with_suffix(".tmp")
     tmp.write_text(text, encoding="ascii")
     os.replace(tmp, path)

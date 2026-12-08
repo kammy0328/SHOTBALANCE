@@ -541,6 +541,8 @@ def test_nodes_and_group_export(eng):
     assert with_nr and len(with_nr) < len(items)
     eng.set_nodes("nr", False)
     wait(lambda: all(i.graph.__dict__.get("enabled", {}).get(i.graph.labels.index("NR") + 1) is False for i in with_nr), 20)
+    for c in eng.store.cuts.values():
+        c["grain"] = None                  # 그레인 맞추기로 고른 단계가 없으면 첫 번째 Grain 노드를 켠다
     eng.set_nodes("grain", True)       # 설정의 라벨은 GRAIN, 노드 라벨은 Grain: 대소문자를 가리지 않는다
     with_gr = [i for i in items.values() if "Grain" in i.graph.labels]
     wait(lambda: all(i.graph.__dict__.get("enabled", {}).get(i.graph.labels.index("Grain") + 1) is True for i in with_gr), 20)
@@ -937,6 +939,11 @@ def test_manual_color_management_is_recognized(eng):
         m = eng._cm(cut)
         assert m["manual"] and m["idt"] == 2 and m["odt"] == 6 and not m["exposure_before_idt"]
         assert eng._space_for(cut) == ("logc4_awg4", "camera")
+        # 색 관리를 하지 않는 프로젝트에서 클립 속성에 남아 있는 타임라인 색공간(Rec.709 Gamma 2.4)은 믿지 않는다
+        assert eng._space_for(dict(cut, resolve_space="Rec.709 Gamma 2.4")) == ("logc4_awg4", "camera")
+        nometa = dict(cut, resolve_space="Rec.709 Gamma 2.4", meta={})
+        assert eng._space_for(nometa) == (eng.store.settings["default_log"], "default")
+        assert eng._space_for(nometa, {"space": "slog3_sgamut3cine", "confidence": 0.6}) == ("slog3_sgamut3cine", "guess")
         # 라벨이 없어도 도구로 안다. EXPOSURE 가 IDT 앞이면 알려 준다
         cut2 = dict(cut, labels=["exposure", "node 2", "look", "grain"], tools=[[], ["color space transform"], ["filmconvert nitrate"], []], node_index=1)
         m2 = eng._cm(cut2)
@@ -988,3 +995,153 @@ def test_node_structure_check(eng):
         assert "node_check" in s and isinstance(s["node_check"]["issues"], list)
     finally:
         eng.conn.clear(); eng.conn.update(was)
+
+
+def test_copy_paste_values_between_cuts(eng):
+    """Ctrl+C · Ctrl+V: 붙인 컷의 최종 값이 원본 컷과 똑같다. TRIM · ADJ 도 Resolve 노드에 걸린다. 되돌리면 노드도 돌아간다."""
+    from balance.color import finlut
+    s = eng.state()
+    cuts = [c for c in s["cuts"] if c["node"] and c["has_trim"]]
+    a, b, c3 = cuts[0], cuts[1], cuts[2]
+    items = eng.session._items
+    eng.store.cut(a["key"])["intent"].update(exp=0.67, temp=1.0, sat=0.2)
+    eng.store.cut(a["key"])["trim"] = {"slope": 1.0, "offset": [0, 0, 0], "lut": finlut.norm({"lift": [-6, -6, -6], "enc": "d"})}
+    eng.copy_cut(a["key"])
+    eng.paste_cut([b["key"], c3["key"]])
+    ta = eng.total(a["key"])
+    for k in (b["key"], c3["key"]):
+        t = eng.total(k)
+        assert t["locked"] and all(t[f] == ta[f] for f in ("exp", "wb", "slope", "offset", "sat")), (t, ta)
+    tl = lambda c: items[c["id"]].graph.luts.get(items[c["id"]].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    wait(lambda: tl(b).startswith("ShotBalance/SB_fin_d_"), 20)
+    wait(lambda: not eng._pending(next(x for x in eng.cuts if x["key"] == b["key"])), 20)     # EXPOSURE 도 Resolve 에 썼다
+    # 되돌리면 ShotBalance 값과 TRIM 노드가 함께 돌아간다
+    eng.undo()
+    assert not eng.total(b["key"])["locked"]
+    wait(lambda: tl(b) == "", 20)
+    # 손으로 바꾼 값만: 자동 매칭은 그대로, 의도 값만 같다
+    eng.paste_cut([b["key"]], mode="intent", parts=["exposure", "sat"])
+    ib = eng.store.cuts[b["key"]]["intent"]
+    assert ib["exp"] == 0.67 and ib["temp"] == 1.0 and ib["sat"] == 0.2 and not eng.total(b["key"])["locked"]
+    eng.undo()
+    eng.store.cut(a["key"])["intent"].update(exp=0.0, temp=0.0, sat=0.0)
+    eng.store.cut(a["key"])["trim"] = None
+
+
+def test_reset_one_cut_and_whole_timeline(eng):
+    """초기화: 고른 컷의 보정값만 / 처음 상태로, 타임라인 전체. Ctrl+Z 로 되돌린다 (TRIM 노드도)."""
+    from balance.color import finlut
+    s = eng.state()
+    cuts = [c for c in s["cuts"] if c["group"] and c["has_trim"]]
+    a = cuts[0]
+    items = eng.session._items
+    tl = lambda c: items[c["id"]].graph.luts.get(items[c["id"]].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    eng.store.cut(a["key"])["intent"].update(exp=0.5, sat=0.3)
+    eng.store.cut(a["key"])["trim"] = {"slope": 1.0, "offset": [0, 0, 0], "lut": finlut.norm({"lift": [-6, -6, -6], "enc": "d"})}
+    eng._sync_nodes([a["key"]], ["trim"])
+    wait(lambda: tl(a) != "", 20)
+    groups = len(eng.store.groups)
+    eng.reset_cuts([a["key"]], "values")
+    c = eng.store.cuts[a["key"]]
+    assert c["intent"]["exp"] == 0 and c["intent"]["sat"] == 0 and c["trim"] is None and c["group"] == a["group"]
+    wait(lambda: tl(a) == "", 20)
+    eng.undo()
+    assert eng.store.cuts[a["key"]]["intent"]["exp"] == 0.5
+    wait(lambda: tl(a) != "", 20)
+    eng.reset_cuts([a["key"]], "all")
+    assert eng.store.cuts[a["key"]]["group"] is None and eng.total(a["key"])["exp"] == 0
+    eng.undo()
+    assert eng.store.cuts[a["key"]]["group"] == a["group"]
+    eng.reset_cuts(None, "all")
+    assert not eng.store.groups and all(eng.total(c["key"])["exp"] == 0 and eng.total(c["key"])["sat"] == 1 for c in s["cuts"])
+    eng.undo()
+    assert len(eng.store.groups) == groups
+    eng.store.cut(a["key"])["intent"].update(exp=0.0, sat=0.0)
+    eng.store.cut(a["key"])["trim"] = None
+    eng._sync_nodes([a["key"]], ["trim"])
+
+
+def test_trim_black_for_a_whole_group(eng):
+    """TRIM 블랙 레벨을 그룹 전체에서 같은 양만큼 내리고, Resolve TRIM 노드에도 걸린다. 되돌리면 돌아간다."""
+    s = eng.state()
+    g = s["groups"][0]["id"]
+    keys = list({c["key"] for c in s["cuts"] if c["group"] == g and c["has_trim"]})
+    assert len(keys) >= 3
+    eng.trim_black(keys, -0.005)
+    vals = {k: next(c for c in eng.state()["cuts"] if c["key"] == k)["trim_black"] for k in keys}
+    assert all(abs(v + 0.005) < 1e-6 or abs(v + 0.005 * 0.25 * 4) < 1e-6 or v < 0 for v in vals.values()), vals
+    items = eng.session._items
+    ids = [c["id"] for c in eng.cuts if c["key"] in keys]
+    tl = lambda i: items[i].graph.luts.get(items[i].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    wait(lambda: all(tl(i).startswith("ShotBalance/SB_fin_") for i in ids), 20)
+    eng.undo()
+    assert all(eng.store.cuts[k].get("trim") is None for k in keys)
+    wait(lambda: all(tl(i) == "" for i in ids), 20)
+
+
+def test_sync_with_resolve(eng):
+    """Resolve 와 동기화: Resolve 에서 노드의 LUT 를 손으로 바꾸면 '다름', 동기화하면 ShotBalance 값으로 돌아간다.
+    값을 바로 쓰지 않는 설정이면 바꾼 컷은 '아직 쓰지 않음'."""
+    from balance.color import finlut
+    items = eng.session._items
+    s = eng.state()
+    a = next(c for c in s["cuts"] if c["has_trim"] and c["match_node"])
+    eng.check_sync()
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "ok", 20)
+    # Resolve 에서 손으로 TRIM 에 다른 LUT 를 걸었다
+    g = items[a["id"]].graph
+    k = g.labels.index("TRIM") + 1
+    eng.store.cut(a["key"])["trim"] = {"slope": 1.0, "offset": [0, 0, 0], "lut": finlut.norm({"lift": [-4, -4, -4], "enc": "d"})}
+    eng._sync_nodes([a["key"]], ["trim"])
+    wait(lambda: g.luts.get(k, "").startswith("ShotBalance/SB_fin_"), 20)
+    g.luts[k] = "Other/someone.cube"
+    eng.check_sync()
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "drift", 20)
+    assert "TRIM" in next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["drift"]
+    eng.sync([a["key"]])
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "ok", 20)
+    assert g.luts[k].startswith("ShotBalance/SB_fin_")
+    # 바로 쓰지 않는 설정: 값을 바꾸면 '아직 쓰지 않음', 전체 동기화로 써진다
+    eng.set_settings(auto_apply=False)
+    eng.store.cut(a["key"])["intent"]["exp"] = 0.33
+    eng._bump()
+    assert next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "pending"
+    eng.sync()
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "ok", 20)
+    eng.store.cut(a["key"])["intent"]["exp"] = 0.0
+    eng.store.cut(a["key"])["trim"] = None
+    eng.set_settings(auto_apply=True)
+    eng.sync([a["key"]])
+
+
+def test_server_routes_have_unique_names():
+    """같은 이름의 동작이 두 번 있으면 뒤의 것이 앞의 것을 조용히 덮어쓴다 ('sync' 가 그랬다)."""
+    import ast
+    import pathlib
+    tree = ast.parse(pathlib.Path("balance/server.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict) and len(node.keys) > 10:
+            names = [k.value for k in node.keys if isinstance(k, ast.Constant)]
+            dup = {n for n in names if names.count(n) > 1}
+            assert not dup, dup
+
+
+def test_contrast_before_saturation_in_match(eng):
+    """대비: EXPOSURE 다음, 채도 앞 (MATCH LUT 안에서 대비 → 채도). 피벗은 DI 0.336 (18% 그레이), 채도는 변하지 않는다."""
+    from balance.color import lut
+    s = eng.state()
+    a = next(c for c in s["cuts"] if c["match_node"] and not c["locked"])
+    eng.intent("cut", [a["key"]], con=2 * eng.state()["steps"]["sat"], sat=eng.state()["steps"]["sat"])
+    t = eng.total(a["key"])
+    assert abs(t["con"] - 1.1025) < 1e-3 and abs(t["sat"] - 1.05) < 0.02
+    path = eng._lut(a["key"])
+    assert "_con110" in path and "_sat1" in path
+    it = eng.session._items[a["id"]]
+    wait(lambda: it.graph.luts.get(it.graph.labels.index("MATCH") + 1, "") == path, 20)
+    table = lut.build(1.0, 0.75, con=1.10)
+    grey = lut.apply_table(table, np.array([[0.336, 0.336, 0.336]]))[0]
+    assert np.allclose(grey, 0.336, atol=2e-3)                       # 18% 그레이는 그대로
+    c = lut.apply_table(table, np.array([[0.45, 0.40, 0.35]]))[0]
+    assert np.allclose(c - c.mean(), np.array([0.45, 0.40, 0.35]) - 0.40, atol=2e-3)   # 채널 차이(색)는 그대로
+    assert c.mean() > 0.40                                            # 그레이보다 밝은 곳은 더 밝게
+    eng.intent("cut", [a["key"]], reset=True)

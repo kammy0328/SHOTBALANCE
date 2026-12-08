@@ -10,12 +10,16 @@ LUT 는 (채도, 밀도) 두 값으로만 정해진다. 그래서 컷마다 파�
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from .gamuts import EXPOSURE_W, weighted
 
 SIZE = 33
 SAT_MIN, SAT_MAX = 0.40, 1.80
+CON_MIN, CON_MAX = 0.50, 2.00
+PIVOT = 0.336             # DaVinci Intermediate 에서 18% 그레이의 코드값 (대비의 기준)
 DENSITIES = (0.0, 0.75, 1.25, 2.0)      # 밝기 그대로 두지 않음 / 밝기 유지 / 조금 진하게 / 진하게
 
 
@@ -53,6 +57,22 @@ def saturate(code: np.ndarray, sat: float, density: float) -> np.ndarray:
     return (p[..., None] + np.float32(sat) * (code - p[..., None])).astype(np.float32)
 
 
+def contrast(code: np.ndarray, con: float) -> np.ndarray:
+    """대비. DaVinci Intermediate(로그)에서 18% 그레이(PIVOT)를 기준으로 밝기만 벌리거나 모은다.
+        out = code + (con − 1)·(Y − PIVOT),  Y = 세 채널의 가중 평균
+    세 채널에 같은 양을 더하므로 채널 사이의 차이(로그에서의 색 비율)는 그대로다: 대비를 바꿔도 채도와 색이 변하지 않는다.
+    18% 그레이는 그대로 남는다."""
+    code = np.asarray(code, np.float32)
+    if abs(con - 1.0) < 1e-6:
+        return code
+    y = weighted(code, EXPOSURE_W)
+    return (code + np.float32(con - 1.0) * (y - np.float32(PIVOT))[..., None]).astype(np.float32)
+
+
+def quantize_con(con: float) -> float:
+    return round(float(np.clip(con, CON_MIN, CON_MAX)), 2)
+
+
 def quantize(sat: float, density: float) -> tuple[float, float]:
     """파일로 만들 값: 채도는 1% 단위, 밀도는 정해진 단계 중 가장 가까운 것."""
     s = round(float(np.clip(sat, SAT_MIN, SAT_MAX)), 2)
@@ -60,22 +80,31 @@ def quantize(sat: float, density: float) -> tuple[float, float]:
     return s, d
 
 
-def is_identity(sat: float) -> bool:
-    return abs(round(float(sat), 2) - 1.0) < 0.005
+def is_identity(sat: float, con: float = 1.0) -> bool:
+    return abs(round(float(sat), 2) - 1.0) < 0.005 and abs(quantize_con(con) - 1.0) < 0.005
 
 
-def lut_name(sat: float, density: float) -> str:
+def lut_name(sat: float, density: float, con: float = 1.0) -> str:
     s, d = quantize(sat, density)
-    return f"SB_sat{int(round(s * 100)):03d}_den{int(round(d * 100)):03d}.cube"
+    c = quantize_con(con)
+    return f"SB_sat{int(round(s * 100)):03d}_den{int(round(d * 100)):03d}" + ("" if abs(c - 1) < 0.005 else f"_con{int(round(c * 100)):03d}") + ".cube"
 
 
-def build(sat: float, density: float, size: int = SIZE) -> np.ndarray:
-    """(size, size, size, 3) 테이블. 축 순서는 [B][G][R] (.cube 파일은 R 이 가장 빨리 변한다)."""
+def parse_name(name: str) -> tuple[float, float]:
+    """파일 이름 → (채도, 대비)."""
+    m = re.search(r"_sat(\d{3})", name)
+    k = re.search(r"_con(\d{3})", name)
+    return (int(m.group(1)) / 100.0 if m else 1.0), (int(k.group(1)) / 100.0 if k else 1.0)
+
+
+def build(sat: float, density: float, size: int = SIZE, con: float = 1.0) -> np.ndarray:
+    """(size, size, size, 3) 테이블. 축 순서는 [B][G][R] (.cube 파일은 R 이 가장 빨리 변한다).
+    순서: 대비 → 채도 (노출을 맞춘 뒤 대비, 그 뒤에 채도)."""
     s, d = quantize(sat, density)
     ax = np.linspace(0.0, 1.0, size, dtype=np.float32)
     b, g, r = np.meshgrid(ax, ax, ax, indexing="ij")
     code = np.stack([r, g, b], axis=-1)
-    return np.clip(saturate(code, s, d), 0.0, 1.0).astype(np.float32)
+    return np.clip(saturate(contrast(code, quantize_con(con)), s, d), 0.0, 1.0).astype(np.float32)
 
 
 def cube_text(table: np.ndarray, title: str) -> str:
