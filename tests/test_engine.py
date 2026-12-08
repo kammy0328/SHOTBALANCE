@@ -570,8 +570,10 @@ def test_finish_matches_black_and_white_on_graded_stills(eng):
     from balance.resolve.mock import MockProject
     MockProject.finish_look = True
     try:
+        eng.session.resolve.page = "edit"
         eng.finish("run")
         wait(lambda: eng.job is None and eng.last_finish is not None, 120)
+        assert eng.session.resolve.page == "color"            # 스틸은 컬러 페이지에서만 나온다
         f = eng.last_finish
         rows = f["rows"]
         fixed = [r for r in rows if r["status"] == "fixed"]

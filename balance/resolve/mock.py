@@ -278,6 +278,14 @@ class _PM:
 class MockResolve:
     def __init__(self, project):
         self.project = project
+        self.page = "edit"
+
+    def GetCurrentPage(self):
+        return self.page
+
+    def OpenPage(self, name):
+        self.page = name
+        return True
 
     def GetProductName(self):
         return "DaVinci Resolve Studio (데모)"

@@ -163,6 +163,10 @@ def _flicker_gain(kind: str | None, i: int, n: int) -> tuple[float, float]:
         return 1.0, 1.0
     if kind == "ramp":
         return 0.55 + 0.9 * (i / max(n - 1, 1)), 1.0
+    if kind == "fade_in":                 # 10번 프레임부터 14프레임에 걸쳐 밝아진다 (테스트용)
+        return float(np.clip((i - 10) / 14.0, 0.002, 1.0)), 1.0
+    if kind == "fade_out":                # 70번 프레임까지 14프레임에 걸쳐 어두워진다
+        return float(np.clip((69 - i) / 14.0, 0.002, 1.0)), 1.0
     return 1.0, 1.0
 
 

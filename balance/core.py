@@ -508,6 +508,7 @@ class Engine:
             tmp.mkdir(parents=True, exist_ok=True)
             paths = {}
             try:
+                self.session.open_color_page()
                 self.session.goto(cut["id"])
                 for name, slope in check.TESTS:
                     if not self.session.write_cdl(cut["id"], label, slope, (0.0, 0.0, 0.0)):
@@ -538,7 +539,7 @@ class Engine:
             want = label.strip().lower()
             cuts = [c for c in self.cuts if want in (c.get("labels") or []) and (keys is None or c["key"] in keys)]
             if not cuts:
-                self._toast(f"라벨이 {label} 인 노드가 있는 컷이 없습니다. Grain 바로 앞에 {label} 노드를 만들어 주세요", "warn")
+                self._toast(f"라벨이 {label} 인 노드가 있는 컷이 없습니다. Grain 바로 앞에 {label} 노드를 만들고, 방금 만들었다면 위쪽의 새로고침을 누르세요", "warn")
                 return
             if action == "reset":
                 cuts = [c for c in cuts if self.store.cuts.get(c["key"], {}).get("trim")]
@@ -573,6 +574,7 @@ class Engine:
         def run():
             rows: list[dict] = []
             try:
+                self.session.open_color_page()
                 if action == "reset":
                     for c in cuts:
                         write(c, 1.0, 0.0)
@@ -587,9 +589,13 @@ class Engine:
                     if self.job["cancel"]:
                         return
                     s0, o0 = trim_of(c)
-                    self.session.goto(c["id"])
+                    if not self.session.goto(c["id"]):
+                        step()
+                        continue                           # 타임라인에서 사라진 컷
                     write(c, s0, o0)
                     lv = shoot(c, "a")
+                    if lv is None and not rows and c is cuts[0]:
+                        raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지, 뷰어에 그림이 보이는지 확인하세요")
                     if lv is not None:
                         rows.append(dict(key=c["key"], id=c["id"], index=c["index"], **lv, status="same", why=[]))
                     step()

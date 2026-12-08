@@ -342,8 +342,14 @@ class ResolveSession:
                     nc += 1
         return ng, nc
 
+    def open_color_page(self) -> None:
+        """스틸 내보내기는 컬러 페이지에서만 된다."""
+        res = self.resolve
+        if res is not None and _call(res, "GetCurrentPage", default="") != "color":
+            _call(res, "OpenPage", "color", default=False)
+
     def export_still(self, path) -> bool:
-        """지금 재생헤드 프레임을 (그레이딩이 적용된 그대로) 파일로 내보낸다."""
+        """지금 재생헤드 프레임을 (그레이딩이 적용된 그대로) 파일로 내보낸다. 컬러 페이지여야 한다."""
         return bool(_call(self._project(), "ExportCurrentFrameAsStill", str(path), default=False))
 
     def goto(self, cut_id: str, at_start: bool = False) -> bool:

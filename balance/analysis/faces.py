@@ -41,6 +41,7 @@ ARC_SAME_ID = 0.28
 ARC_LINK_ID = 0.28
 VERIFY_SIDE = 320         # 얼굴 재확인: 잘라 낸 그림의 크기
 VERIFY_CONTEXT = 2.25     # 얼굴 재확인: 상자의 몇 배를 잘라 보는가
+VERIFY_BIG = 0.60         # 큰 클로즈업을 좁게 잘라 다시 볼 때의 기준
 VERIFY_MIN = 0.30         # 재확인 점수가 이보다 낮으면 얼굴이 아닌 것으로 보고 버린다
 ARC_DUP = 0.45            # 같은 프레임의 두 얼굴이 이만큼 닮았으면 한 얼굴을 두 번 검출한 것이다
 _ARC_TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
@@ -147,13 +148,31 @@ class FaceEngine:
             return
         self._tried = True
         try:
+            # 모델은 파일 경로가 아니라 메모리로 읽어 넘긴다. Windows 의 OpenCV 는 한글이 들어간 경로
+            # (사용자 이름이 한글인 PC 의 임시 폴더 · AppData)를 열지 못한다
+            none = np.empty(0, np.uint8)
+
+            def blob(name: str) -> np.ndarray:
+                return np.fromfile(self._path(name), np.uint8)
+
             if self.detector_ready:
-                self._det = cv2.FaceDetectorYN.create(self._path(YUNET), "", (320, 320), 0.6, 0.3, 200)
-                self._ver = cv2.FaceDetectorYN.create(self._path(YUNET), "", (VERIFY_SIDE, VERIFY_SIDE), 0.05, 0.3, 50)
+                try:
+                    y = blob(YUNET)
+                    self._det = cv2.FaceDetectorYN.create("onnx", y, none, (320, 320), 0.6, 0.3, 200)
+                    self._ver = cv2.FaceDetectorYN.create("onnx", y, none, (VERIFY_SIDE, VERIFY_SIDE), 0.05, 0.3, 50)
+                except (cv2.error, TypeError):
+                    self._det = cv2.FaceDetectorYN.create(self._path(YUNET), "", (320, 320), 0.6, 0.3, 200)
+                    self._ver = cv2.FaceDetectorYN.create(self._path(YUNET), "", (VERIFY_SIDE, VERIFY_SIDE), 0.05, 0.3, 50)
             if self.hq_ready:
-                self._arc = cv2.dnn.readNetFromONNX(self._path(ARCFACE))
+                try:
+                    self._arc = cv2.dnn.readNetFromONNX(blob(ARCFACE))
+                except (cv2.error, TypeError):
+                    self._arc = cv2.dnn.readNetFromONNX(self._path(ARCFACE))
             if self.recognizer_ready:
-                self._rec = cv2.FaceRecognizerSF.create(self._path(SFACE), "")
+                try:
+                    self._rec = cv2.FaceRecognizerSF.create("onnx", blob(SFACE), none)
+                except (cv2.error, TypeError):
+                    self._rec = cv2.FaceRecognizerSF.create(self._path(SFACE), "")
         except Exception as e:  # noqa: BLE001
             self.error = f"{type(e).__name__}: {str(e)[:120]}"
             self._det = self._det or None
@@ -192,27 +211,37 @@ class FaceEngine:
             if ver is None:
                 return None
             x, y, bw, bh = (float(v) for v in box)
-            side = VERIFY_CONTEXT * max(bw, bh)
             cx, cy = x + bw / 2, y + bh / 2
-            x0, y0, x1, y1 = (int(round(v)) for v in (cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2))
             h, w = bgr.shape[:2]
-            pad = (max(0, -y0), max(0, y1 - h), max(0, -x0), max(0, x1 - w))
-            crop = bgr[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
-            if crop.size == 0:
-                return 0.0
-            if any(pad):
-                crop = cv2.copyMakeBorder(crop, *pad, cv2.BORDER_REPLICATE)
-            crop = cv2.resize(crop, (VERIFY_SIDE, VERIFY_SIDE), interpolation=cv2.INTER_CUBIC if crop.shape[0] < VERIFY_SIDE else cv2.INTER_AREA)
-            try:
-                _, found = ver.detect(crop)
-            except cv2.error:
-                return None
-            best = 0.0
-            if found is not None:
-                c, lim = VERIFY_SIDE / 2, VERIFY_SIDE * 0.22
-                for r in found:
+
+            def score(context: float, lim: float) -> float | None:
+                side = context * max(bw, bh)
+                x0, y0, x1, y1 = (int(round(v)) for v in (cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2))
+                pad = (max(0, -y0), max(0, y1 - h), max(0, -x0), max(0, x1 - w))
+                crop = bgr[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
+                if crop.size == 0:
+                    return 0.0
+                if any(pad):
+                    crop = cv2.copyMakeBorder(crop, *pad, cv2.BORDER_REPLICATE)
+                crop = cv2.resize(crop, (VERIFY_SIDE, VERIFY_SIDE),
+                                  interpolation=cv2.INTER_CUBIC if crop.shape[0] < VERIFY_SIDE else cv2.INTER_AREA)
+                try:
+                    _, found = ver.detect(crop)
+                except cv2.error:
+                    return None
+                best, c = 0.0, VERIFY_SIDE / 2
+                for r in (found if found is not None else []):
                     if abs(r[0] + r[2] / 2 - c) < lim and abs(r[1] + r[3] / 2 - c) < lim and r[2] > lim:
                         best = max(best, float(r[14]))
+                return best
+
+            best = score(VERIFY_CONTEXT, VERIFY_SIDE * 0.22)
+            if best is not None and best < VERIFY_MIN and max(bw, bh) >= 0.25 * w:
+                # 화면을 가득 채운 클로즈업은 주변을 넓게 자르면 화면 밖(늘린 가장자리)이 많이 들어가 점수가 떨어진다.
+                # 좁게 잘라 한 번 더 보고, 그때는 더 높은 점수를 요구한다
+                tight = score(1.35, VERIFY_SIDE * 0.28)
+                if tight is not None and tight >= VERIFY_BIG:
+                    return tight
             return best
 
     def detect(self, bgr: np.ndarray) -> list[dict]:

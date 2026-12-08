@@ -197,3 +197,21 @@ def test_duplicate_detections_collapse():
            dict(base, quality=0.7, frame=1, emb=e1.tolist(), box=[0.25, 0.1, 0.5, 0.8])]
     faces = _cluster(obs)
     assert len(faces) == 2 and sorted(f["count"] for f in faces) == [1, 2]
+
+
+def test_fade_is_found_and_strobe_dark_start_is_not_a_fade():
+    """페이드 인/아웃은 측정에서 빼고 표시한다. 스트로브의 어두운 순간에서 시작하는 컷은 페이드가 아니다."""
+    from dataclasses import replace
+    base = next(s for s, grp, _, _ in DEMO if grp == "스튜디오" and not s.flicker)
+    run = lambda shot, a, b: analyze_clip(lambda: SyntheticSource(shot), a, b, lambda g: shot.tagged or shot.space, None, name=shot.name)[0]   # noqa: E731
+    plain = run(base, 10, 70)
+    fin = run(replace(base, flicker="fade_in"), 10, 70)
+    assert fin["fade"]["in"] >= 8 and fin["fade"]["out"] == 0 and fin["temporal"]["kind"] == "steady"
+    assert abs(fin["stats"]["p50"] - plain["stats"]["p50"]) < 0.1              # 페이드 구간이 측정에 섞이지 않았다
+    assert fin["head"]["frame"] >= 8 and abs(fin["head"]["stats"]["p50"] - plain["stats"]["p50"]) < 0.6
+    fout = run(replace(base, flicker="fade_out"), 10, 70)
+    assert fout["fade"]["out"] >= 8 and fout["fade"]["in"] == 0 and abs(fout["stats"]["p50"] - plain["stats"]["p50"]) < 0.1
+    strobe = next(s for s, _, _, _ in DEMO if s.flicker == "strobe")
+    dark = run(strobe, 17, 77)            # 17번 프레임은 스트로브의 어두운 순간이다
+    assert dark["fade"] == {"in": 0, "out": 0} and dark["head"]["frame"] > 0
+    assert plain["fade"] == {"in": 0, "out": 0} and plain["head"]["frame"] == 0 and plain["strip"]

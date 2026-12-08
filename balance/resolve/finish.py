@@ -25,7 +25,11 @@ MAX_SLOPE = 0.120
 def levels(path) -> dict | None:
     """스틸의 블랙 · 화이트 레벨 (0~1). black_ok: 블랙이 면으로 깔려 있어 믿을 수 있는가."""
     import cv2
-    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    try:
+        # cv2.imread 는 Windows 에서 한글이 들어간 경로를 읽지 못한다. 바이트로 읽어 풀어 준다
+        img = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
+    except (OSError, ValueError, cv2.error):
+        img = None
     if img is None or img.ndim < 3:
         return None
     scale = 65535.0 if img.dtype == np.uint16 else 255.0
