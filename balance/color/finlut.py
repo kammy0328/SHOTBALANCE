@@ -183,7 +183,8 @@ def apply(code, p: dict) -> np.ndarray:
 def name(p: dict) -> str:
     q = norm(p)
     s = lambda v: f"{'m' if v < 0 else 'p'}{abs(v):02d}"       # noqa: E731
-    return (f"SB_fin_{q['enc']}_l{s(q['lift'][0])}{s(q['lift'][1])}{s(q['lift'][2])}_c{s(q['con'])}{'' if q['pv'] == PV_DEFAULT else f"v{q['pv']:02d}"}_g{s(q['gain'])}"
+    pv = "" if q["pv"] == PV_DEFAULT else "v%02d" % q["pv"]          # (3.11 은 f-문자열 안에 같은 따옴표를 못 쓴다)
+    return (f"SB_fin_{q['enc']}_l{s(q['lift'][0])}{s(q['lift'][1])}{s(q['lift'][2])}_c{s(q['con'])}{pv}_g{s(q['gain'])}"
             f"_r{q['ceil']:02d}_s{q['knee']:02d}.cube")
 
 
