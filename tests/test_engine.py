@@ -563,3 +563,35 @@ def test_nodes_and_group_export(eng):
     g0 = s["groups"][0]
     members = [c for c in s["cuts"] if c["group"] == g0["id"]]
     assert all(items[c["id"]].GetColorGroup().GetName() == g0["name"] for c in members)
+
+
+def test_finish_matches_black_and_white_on_graded_stills(eng):
+    """마지막 다듬기: 스틸에서 블랙 · 화이트를 재고, 중앙값에서 조금 벗어난 컷만 TRIM 노드로 맞춘다."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    try:
+        eng.finish("run")
+        wait(lambda: eng.job is None and eng.last_finish is not None, 120)
+        f = eng.last_finish
+        rows = f["rows"]
+        fixed = [r for r in rows if r["status"] == "fixed"]
+        assert f["black"] is not None and f["white"] is not None and len(rows) >= 20 and len(fixed) >= 3
+        for r in fixed:
+            # 맞춘 컷은 기준에 가까워졌다 (맞추려던 쪽만 본다)
+            if "black_far" not in r["why"] and "no_black" not in r["why"]:
+                assert abs(r["black_after"] - f["black"]) < max(0.005, 0.35 * abs(r["black"] - f["black"])), r
+            if not {"white_far", "white_clip"} & set(r["why"]):
+                assert abs(r["white_after"] - f["white"]) < max(0.008, 0.35 * abs(r["white"] - f["white"])), r
+            g = eng.session._items[r["id"]].graph
+            assert eng.session._items[r["id"]].cdls[g.labels.index("TRIM") + 1]["Slope"].startswith(f"{r['slope']:.6f}"[:6])
+        # 많이 다른 컷은 건드리지 않고 이유를 남긴다
+        assert any(r["status"] == "skip" and r["why"] for r in rows)
+        s = eng.state()
+        assert sum(1 for c in s["cuts"] if c["trim"]) == len(fixed)
+        eng.finish("reset")
+        wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
+        r0 = fixed[0]
+        g = eng.session._items[r0["id"]].graph
+        assert eng.session._items[r0["id"]].cdls[g.labels.index("TRIM") + 1]["Slope"].split()[0] == "1.000000"
+    finally:
+        MockProject.finish_look = False

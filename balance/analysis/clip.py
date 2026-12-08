@@ -8,10 +8,10 @@ import numpy as np
 from ..color import preview, spaces
 from . import encoding, measure, temporal
 from ..color.gamuts import EXPOSURE_W, weighted
-from .faces import FaceEngine, same_threshold, similarity
+from .faces import VERIFY_MIN, FaceEngine, same_threshold, similarity
 
 #: 측정 방식이 바뀌면 올린다. 캐시된 분석 결과가 무효가 된다.
-ANALYSIS_VERSION = 7
+ANALYSIS_VERSION = 8
 
 STAT_SIDE = 480        # 통계용 프레임 긴 변
 FACE_SIDE = 1280       # 얼굴·스킨 측정용 프레임 긴 변
@@ -113,6 +113,7 @@ def _cluster(obs: list[dict]) -> list[dict]:
         out.append(dict(_crop=g[0].get("_crop"), rgb=[float(v) for v in rgb], rgb_face=rgb_face, quality=round(q, 3), n=int(sum(m["n"] for m in g)),
                         count=len(g), emb=emb, ident=g[0].get("ident"),
                         enorm=round(float(np.mean([m["enorm"] for m in g if m.get("enorm")])), 2) if any(m.get("enorm") for m in g) else None,
+                        redet=round(float(np.mean([m["redet"] for m in g if m.get("redet") is not None])), 2) if any(m.get("redet") is not None for m in g) else None,
                         size=float(np.median([m["size"] for m in g])),
                         box=[float(v) for v in g[0]["box"]], clip=float(np.mean([m["clip"] for m in g]))))
     out.sort(key=lambda c: -(c["size"] * c["quality"]))
@@ -280,6 +281,8 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
         floors: list[tuple[list, float]] = []
         bgs: list[tuple[list, float]] = []
         detector = "none"
+        rejected: list[float] = []
+
         def observe(i: int, gain: float, into: list, scene: bool) -> None:
             """프레임 i 의 얼굴 · 스킨을 재서 into 에 더한다. gain: 대표 레벨로 옮기는 배율 (경계 프레임은 1)."""
             nonlocal detector
@@ -317,6 +320,11 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                     sk = measure.sample_skin(lin_hi, d["lm"], clipped, d["score"])
                     if sk is None or sk["quality"] < 0.12:
                         continue
+                    # 손 · 뒤통수 같은 것이 얼굴로 잡히는 일이 있다. 상자 주변만 떼어 다시 검출해 확인한다
+                    again = engine.verify(bgr, d["box"])
+                    if again is not None and again < VERIFY_MIN:
+                        rejected.append(round(again, 2))
+                        continue
                     # 인물 구분용 임베딩은 원본 해상도에서 얼굴만 잘라, 그 얼굴에 노출을 맞춰서 뽑는다.
                     # 줄인 화면의 작은 얼굴이나 어두운 얼굴에서 뽑으면 서로 다른 사람이 비슷하게 나온다.
                     if code_full is None:
@@ -324,7 +332,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
                     emb = _embed_face(engine, code_full, space, d, code_full.shape[1] / w)
                     into.append(dict(_crop=_face_jpeg(bgr, d["box"]), rgb=[v * gain for v in sk["rgb"]], quality=sk["quality"], n=sk["n"],
                                      rgb_face=[v * gain for v in sk["rgb_face"]] if sk["rgb_face"] else None, frame=i,
-                                     clip=sk["clip"], ident=None, emb=emb, enorm=d.get("enorm"), size=sk["iod"] / w,
+                                     clip=sk["clip"], ident=None, emb=emb, enorm=d.get("enorm"), redet=again, size=sk["iod"] / w,
                                      box=[d["box"][0] / w, d["box"][1] / h, d["box"][2] / w, d["box"][3] / h]))
             if scene:
                 bg = measure.background_chroma(lin_hi[rows, cols], clipped[rows, cols],
@@ -363,7 +371,7 @@ def analyze_clip(open_source: Callable, src_in: int, src_out: int,
             version=ANALYSIS_VERSION, space=space, guess=g, signal=sig,
             temporal=dict(kind=tmp["kind"], spread=tmp["spread"], rep=round(tmp["rep"], 4)),
             stats=merged, faces=faces, detector=detector, frames=len(order), edges=edges,
-            head=head, tail=tail, fade=fade, strip=strip,
+            head=head, tail=tail, fade=fade, strip=strip, not_faces=len(rejected),
             recognizer=(engine.recognizer if engine is not None and detector == "yunet" else None),
             source=dict(codec=info.codec, pix_fmt=info.pix_fmt, bits=info.bits, width=info.width,
                         height=info.height, fps=round(info.fps, 3), range=info.range_flag,

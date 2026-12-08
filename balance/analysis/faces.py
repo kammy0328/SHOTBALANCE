@@ -39,6 +39,9 @@ ARCFACE_SHA = "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"
 # 다른 사람끼리의 유사도는 0.04 를 중심으로 표준편차 0.06 이라 0.25 위로는 거의 올라오지 않았다 (추정 오인 2 / 5856쌍)
 ARC_SAME_ID = 0.28
 ARC_LINK_ID = 0.28
+VERIFY_SIDE = 320         # 얼굴 재확인: 잘라 낸 그림의 크기
+VERIFY_CONTEXT = 2.25     # 얼굴 재확인: 상자의 몇 배를 잘라 보는가
+VERIFY_MIN = 0.30         # 재확인 점수가 이보다 낮으면 얼굴이 아닌 것으로 보고 버린다
 ARC_DUP = 0.45            # 같은 프레임의 두 얼굴이 이만큼 닮았으면 한 얼굴을 두 번 검출한 것이다
 _ARC_TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
                           [41.5493, 92.3655], [70.7299, 92.2041]], np.float32)
@@ -146,6 +149,7 @@ class FaceEngine:
         try:
             if self.detector_ready:
                 self._det = cv2.FaceDetectorYN.create(self._path(YUNET), "", (320, 320), 0.6, 0.3, 200)
+                self._ver = cv2.FaceDetectorYN.create(self._path(YUNET), "", (VERIFY_SIDE, VERIFY_SIDE), 0.05, 0.3, 50)
             if self.hq_ready:
                 self._arc = cv2.dnn.readNetFromONNX(self._path(ARCFACE))
             if self.recognizer_ready:
@@ -177,6 +181,39 @@ class FaceEngine:
             out.append(dict(box=tuple(float(v) / k for v in f[:4]),
                             lm=(f[4:14].reshape(5, 2) / k).tolist(), score=float(f[14]), row=f, scale=k))
         return out
+
+    def verify(self, bgr: np.ndarray, box) -> float | None:
+        """검출된 상자가 정말 얼굴인지 다시 본다: 상자 주변만 잘라 정해진 크기로 맞춘 뒤 한 번 더 검출해 그 점수를 돌려준다.
+        손 · 뒤통수 · 그릇처럼 화면 전체에서 우연히 걸린 것은 따로 떼어 보면 점수가 낮다.
+        실제 작품의 얼굴 309개에서 0.3 아래는 거의 전부 얼굴이 아니었다. 검출기를 못 쓰면 None."""
+        with self._lock:
+            self._load()
+            ver = getattr(self, "_ver", None)
+            if ver is None:
+                return None
+            x, y, bw, bh = (float(v) for v in box)
+            side = VERIFY_CONTEXT * max(bw, bh)
+            cx, cy = x + bw / 2, y + bh / 2
+            x0, y0, x1, y1 = (int(round(v)) for v in (cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2))
+            h, w = bgr.shape[:2]
+            pad = (max(0, -y0), max(0, y1 - h), max(0, -x0), max(0, x1 - w))
+            crop = bgr[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
+            if crop.size == 0:
+                return 0.0
+            if any(pad):
+                crop = cv2.copyMakeBorder(crop, *pad, cv2.BORDER_REPLICATE)
+            crop = cv2.resize(crop, (VERIFY_SIDE, VERIFY_SIDE), interpolation=cv2.INTER_CUBIC if crop.shape[0] < VERIFY_SIDE else cv2.INTER_AREA)
+            try:
+                _, found = ver.detect(crop)
+            except cv2.error:
+                return None
+            best = 0.0
+            if found is not None:
+                c, lim = VERIFY_SIDE / 2, VERIFY_SIDE * 0.22
+                for r in found:
+                    if abs(r[0] + r[2] / 2 - c) < lim and abs(r[1] + r[3] / 2 - c) < lim and r[2] > lim:
+                        best = max(best, float(r[14]))
+            return best
 
     def detect(self, bgr: np.ndarray) -> list[dict]:
         """여러 크기로 검출해 합친다. YuNet 은 대략 10~300px 얼굴에 맞춰 학습돼 있어서
