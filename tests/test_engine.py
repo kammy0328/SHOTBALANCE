@@ -809,3 +809,25 @@ def test_still_loader_reads_float_tiff(tmp_path):
     assert cv2.imwrite(str(p), img)
     rgb = fin.load(p)
     assert rgb is not None and abs(rgb[0, 0, 0] - 0.5) < 1e-6 and rgb[0, 0, 1] == 0
+
+
+def test_finish_on_one_selected_cut_uses_the_whole_timeline_as_reference(eng):
+    """한 컷만 골라 다듬어도 기준은 전체에서 정하고, 고른 컷만 바꾼다."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    try:
+        eng.last_finish = None
+        cuts = [c for c in eng.state()["cuts"] if c["has_trim"]]
+        before = {c["key"]: c["trim"] for c in cuts}
+        pick = cuts[3]["key"]
+        eng.finish("run", keys=[pick], parts=["levels", "tint"])
+        wait(lambda: eng.job is None and eng.last_finish is not None, 300)
+        f = eng.last_finish
+        assert len(f["rows"]) >= len(cuts) - 2                     # 나머지 컷도 재서 기준에 넣었다
+        assert f["targets"]["all"]["black"] is not None
+        after = {c["key"]: c["trim"] for c in eng.state()["cuts"] if c["has_trim"]}
+        assert all(after[k] == before[k] for k in before if k != pick)
+        eng.finish("reset")
+        wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
+    finally:
+        MockProject.finish_look = False

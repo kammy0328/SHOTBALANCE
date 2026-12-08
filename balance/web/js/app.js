@@ -11,7 +11,7 @@ const flash = (el, cls, ms = 700) => { el.classList.remove(cls); void el.offsetW
 
 const ui = {
   st: null, sel: new Set(), faceSel: new Set(), anchor: null,
-  rAsked: new Set(), rBusy: false,
+  rAsked: new Set(), rSig: null, rTimer: 0,
   src: (() => { try { return localStorage.getItem("sb.src") === "resolve" ? "resolve" : "sb"; } catch { return "sb"; } })(), filter: "all", scope: "cut", compare: false, size: "m",
   view: "cut", sort: "time", edge: null, pairs: new Map(), pairList: [],
   cards: new Map(), chips: new Map(), byId: new Map(), groups: new Map(),
@@ -122,15 +122,26 @@ function renderBar() {
   $("#btn-qc").disabled = !c.project || !!st.job;
   $$("#seg-src button").forEach((b) => b.classList.toggle("is-on", b.dataset.v === ui.src));
   // Resolve 화면 보기: Resolve 에 이미 쓴 값이 받아 둔 그림과 다르면 (적용 · 마지막 다듬기 뒤) 그 컷만 다시 받는다
-  if (ui.src === "resolve" && c.project && !st.job && !ui.rBusy) {
-    const want = [...new Set(st.cuts.filter((x) => x.rthumb && x.rthumb.stale && !x.pending).map((x) => x.key))]
-      .filter((k) => !ui.rAsked.has(k + st.cuts.find((x) => x.key === k).rthumb.url));
-    if (want.length) {
-      want.forEach((k) => ui.rAsked.add(k + st.cuts.find((x) => x.key === k).rthumb.url));
-      ui.rBusy = true;
-      setTimeout(() => { ui.rBusy = false; }, 1500);
-      act("thumbs/resolve", { keys: want });
-    }
+  if (ui.src === "resolve" && c.project) {
+    const staleNow = () => {
+      const s2 = ui.st, out = new Map();
+      for (const x of s2.cuts) if (x.rthumb && x.rthumb.stale && !x.pending && !ui.rAsked.has(x.key + x.rthumb.url + x.rthumb.now)) out.set(x.key, x);
+      return out;
+    };
+    const want = staleNow();
+    const sig = [...want.keys()].join("|") + JSON.stringify(st.cuts.map((x) => x.pending ? 1 : 0));
+    if (want.size && sig !== ui.rSig) {
+      ui.rSig = sig;
+      clearTimeout(ui.rTimer);
+      ui.rTimer = setTimeout(() => {
+        if (ui.src !== "resolve" || ui.st.job) { ui.rSig = null; return; }
+        const w = staleNow();
+        if (!w.size) return;
+        w.forEach((x, k) => ui.rAsked.add(k + x.rthumb.url + x.rthumb.now));
+        act("thumbs/resolve", { keys: [...w.keys()] });
+        toast(`값이 바뀐 ${w.size}컷의 Resolve 화면을 다시 받습니다`);
+      }, 2500);
+    } else if (!want.size) { clearTimeout(ui.rTimer); ui.rSig = null; }
   }
 
   const job = st.job, btn = $("#btn-match");
@@ -827,7 +838,7 @@ function peopleAct(action) {
 
 /* ────────────────────────────────────────────────────── 마지막 다듬기 */
 const FIN_WHY = { no_black: "화면에 블랙이 없음", black_far: "블랙이 많이 다름", white_far: "화이트가 많이 다름", white_clip: "화이트 클리핑",
-  tint_far: "블랙의 색이 큼 (조명색으로 봄)", no_response: "곡선으로 맞출 수 없는 화면", no_group: "대비: 그룹이 없음", no_source: "대비: 원본 프레임이 없음", con_far: "대비가 많이 다름" };
+  tint_far: "블랙의 색이 큼 (조명색으로 봄)", no_response: "곡선으로 맞출 수 없는 화면", no_group: "대비: 그룹이 없음", no_source: "대비: 원본 프레임이 없음", write_failed: "Resolve 에 값이 걸리지 않음", con_far: "대비가 많이 다름" };
 const FIN_PART = { levels: "레벨", tint: "블랙 색", contrast: "대비", rolloff: "롤오프", sat: "채도" };
 const FIN_PARTS = [
   ["levels", "블랙 · 화이트 레벨", "전체 중앙값에서 조금 벗어난 컷의 블랙과 화이트를 맞춥니다"],
@@ -845,11 +856,16 @@ function finishPop() {
   const tgOf = (r) => f ? (f.targets.groups[r.group] || f.targets.all) : null;
   const tintTxt = (t) => t ? ["R", "G", "B"].map((c, i) => `${c}${t[i] >= 0 ? "+" : "−"}${Math.abs(t[i] * 100).toFixed(2)}`).join(" ") : "–";
   const cell = (r, k) => `${pc(r[k])}${r.status === "fixed" && r.after ? ` → ${pc(r.after[k])}` : ""}`;
+  const conCell = (r) => {
+    const t = tgOf(r) && tgOf(r).con, a = r.src_con ? r.con / r.src_con : null, b = r.after && r.src_con ? r.after.con / r.src_con : null;
+    const x = (v) => v == null ? "–" : "×" + v.toFixed(2);
+    return `<td title="원본보다 미드톤을 몇 배 세웠는가. 그룹 기준 ${x(t)}">${x(a)}${r.status === "fixed" && b != null ? ` → ${x(b)}` : ""}</td>`;
+  };
   const tintOf = (m) => m && m.black_rgb ? Math.max(...m.black_rgb.map((v) => Math.abs(v - m.black))) : null;
   const list = rows.map((r) => `<tr class="fin-${r.status}"><td>${F.pad2(r.index)}</td><td>${cell(r, "black")}</td>
     <td>${pc(tintOf(r))}${r.status === "fixed" && r.after ? ` → ${pc(tintOf(r.after))}` : ""}</td><td>${cell(r, "white")}</td>
-    <td title="그룹 기준 ${pc(tgOf(r) && tgOf(r).con)}">${cell(r, "con")}</td><td>${cell(r, "sat")}</td>
-    <td>${[...(r.did || []).map((d) => FIN_PART[d]), ...r.why.map((w) => FIN_WHY[w] || w)].join(", ") || "이미 맞음"}</td></tr>`).join("");
+    ${conCell(r)}<td>${cell(r, "sat")}</td>
+    <td>${[...(r.did || []).map((d) => FIN_PART[d]), ...r.why.map((w) => FIN_WHY[w] || w)].join(", ") || (r.status === "ref" ? "기준용으로 잼" : "이미 맞음")}</td></tr>`).join("");
   const p = h("div", "pop is-wide is-sug is-fin", `<h3>마지막 다듬기</h3>
     <p class="pop-text">그레이딩이 끝난 화면을 Resolve 에서 컷마다 스틸로 뽑아 재고, 기준(같은 그룹, 없으면 전체의 중앙값)에서 벗어난 컷만 <b>${F.esc(s.trim_label)}</b> 노드의 LUT 로 맞춥니다. 곡선마다 맡은 구간 밖은 건드리지 않습니다. 맞추는 컷은 스틸을 5~15장 뽑으므로 컷당 10~20초 걸리고, 그동안 재생헤드가 움직입니다.</p>
     <div class="pop-row"><span>값을 쓸 노드<small>Grain 바로 앞에 두고 Gamma 는 기본값으로 둡니다. ${n}컷에 있음${wrote ? `, ${wrote}컷에 값을 씀` : ""}</small></span>
@@ -862,9 +878,9 @@ function finishPop() {
     <div class="pop-row"><span>채도를 누를 컷<small>채도가 가장 센 컷부터 이만큼만 누릅니다</small></span>
       <div class="seg" id="fin-sat">${[[0.1, "상위 10%"], [0.25, "25%"], [0.5, "50%"]].map(([v, t]) => `<button data-v="${v}" class="${opt.sat_top === v ? "is-on" : ""}">${t}</button>`).join("")}</div></div>
     <div class="people-actions" style="padding:4px 12px 10px">
-      <button class="btn is-solid" data-fin="run"${n ? "" : " disabled"}>재고 맞추기</button>
+      <button class="btn is-solid" data-fin="run"${n ? "" : " disabled"}>${selKeys().length ? `고른 ${selKeys().length}컷 맞추기` : "재고 맞추기"}</button>
       <button class="btn" data-fin="measure"${n ? "" : " disabled"}>재기만 하기</button>
-      <button class="tiny-btn" data-fin="reset"${wrote ? "" : " disabled"}>${F.esc(s.trim_label)} 값 지우기</button>
+      <button class="tiny-btn" data-fin="reset"${wrote ? "" : " disabled"}>${selKeys().length ? `고른 ${selKeys().length}컷의 ` : ""}${F.esc(s.trim_label)} 값 지우기</button>
     </div>
     ${f ? `<div class="pop-sep"></div><div class="pop-row"><span>기준 (화면 신호 %)<small>블랙 ${pc(tg.black)}, 화이트 ${pc(tg.white)}, 채도 상한 ${pc(tg.sat)}</small></span></div>
       <div class="fin-table"><table><thead><tr><th>컷</th><th>블랙</th><th>블랙 색</th><th>화이트</th><th>대비</th><th>채도</th><th></th></tr></thead><tbody>${list}</tbody></table></div>` : ""}`);
@@ -881,7 +897,7 @@ function finishPop() {
     const keys = selKeys();
     if (b.dataset.fin !== "reset" && !opt.parts.size) { toast("맞출 것을 하나 이상 고르세요"); return; }
     closePop();
-    act("finish", { action: b.dataset.fin, keys: keys.length > 1 ? keys : null, parts: [...opt.parts], tint: opt.tint, sat_top: opt.sat_top });
+    act("finish", { action: b.dataset.fin, keys: keys.length ? keys : null, parts: [...opt.parts], tint: opt.tint, sat_top: opt.sat_top });
     if (b.dataset.fin !== "reset") toast("Resolve 에서 컷마다 스틸을 뽑아 잽니다. 끝날 때까지 Resolve 를 건드리지 마세요");
   });
   p.addEventListener("change", (e) => {
@@ -1304,7 +1320,7 @@ function wire() {
     ui.src = b.dataset.v;
     try { localStorage.setItem("sb.src", ui.src); } catch { /* 저장 못 해도 된다 */ }
     if (ui.src === "resolve") {
-      const miss = ui.st.cuts.filter((c) => !c.rthumb && c.media_ok).map((c) => c.key);
+      const miss = ui.st.cuts.filter((c) => !c.rthumb).map((c) => c.key);
       if (miss.length && ui.st.conn.project) { act("thumbs/resolve", { keys: [...new Set(miss)] }); toast(`Resolve 에서 ${new Set(miss).size}컷의 화면을 받습니다. 끝날 때까지 Resolve 를 건드리지 마세요`); }
     }
     render();

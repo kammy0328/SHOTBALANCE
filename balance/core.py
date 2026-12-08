@@ -567,6 +567,8 @@ class Engine:
         sat_q = float(min(max(1.0 - float(sat_top), 0.3), 0.95))
         with self.lock:
             if self.session is None or self.store is None or self.job is not None:
+                if self.job is not None and self.store is not None:
+                    self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
                 return
             label = self.store.settings["trim_label"]
             want = label.strip().lower()
@@ -576,6 +578,14 @@ class Engine:
                 return
             if action == "reset":
                 cuts = [c for c in cuts if self.store.cuts.get(c["key"], {}).get("trim")]
+            fix_keys = set(keys) if keys is not None else None
+            if fix_keys is not None and action != "reset":
+                # 고른 컷만 맞출 때도 기준은 전체에서 정한다. 지난번에 잰 값이 없는 컷이 많으면 그 컷들도 재기만 한다
+                have = {r["key"] for r in (self.last_finish or {}).get("rows", [])}
+                others = [c for c in self.cuts if want in (c.get("labels") or []) and c["key"] not in fix_keys]
+                missing = [c for c in others if c["key"] not in have]
+                if len(missing) * 2 > len(others):
+                    cuts = sorted(cuts + missing, key=lambda c: c["index"])
             group_of = {c["id"]: self.store.cuts.get(c["key"], {}).get("group") for c in cuts}
             self.job = {"kind": "finish", "total": len(cuts) * (1 if action != "run" else 2), "done": 0, "active": [],
                         "cancel": False, "groups": [], "started": time.time()}
@@ -634,6 +644,10 @@ class Engine:
             if rel and rel not in made:
                 made.add(rel)
                 self.session.refresh_luts()               # 새로 만든 LUT 를 Resolve 가 알게 한다
+            if self.session.write_lut(c["id"], label, rel):
+                return ok
+            # 걸리지 않았다: LUT 목록을 다시 읽고 한 번 더 (Resolve 가 아직 파일을 모를 수 있다)
+            self.session.refresh_luts()
             return self.session.write_lut(c["id"], label, rel) and ok
 
         def shoot(tag="a"):
@@ -693,8 +707,10 @@ class Engine:
                             self.session.write_lut(c["id"], label, "")
                             a, _ = self._shoot(tmp, "e0", wait)
                             self.session.write_lut(c["id"], label, f"{luts.SUBDIR}/{fin.PROBE_LUT}")
-                            b, _ = self._shoot(tmp, "e1", wait)
-                            self.session.write_lut(c["id"], label, luts.ensure_finish(self.lut_root, st["lut"]))
+                            try:
+                                b, _ = self._shoot(tmp, "e1", wait)
+                            finally:                       # 프로브 LUT 를 건 채로 두지 않는다 (파일은 곧 지운다)
+                                self.session.write_lut(c["id"], label, luts.ensure_finish(self.lut_root, st["lut"]))
                             got = fin.detect(a, b)
                             if got:
                                 enc_box["enc"] = got
@@ -733,6 +749,10 @@ class Engine:
                     if self.job["cancel"]:
                         break
                     c = by[r["id"]]
+                    if fix_keys is not None and r["key"] not in fix_keys:
+                        r["status"] = "ref"
+                        step()                             # 기준을 정하려고 재기만 한 컷
+                        continue
                     st0 = state_of(c)
                     todo = fin.plan(r, fin.target_for(tg, r), parts, 1.0 if finlut.is_identity(st0["lut"]) else 2.0)
                     goal, r["why"] = todo["goal"], todo["why"]
@@ -836,7 +856,8 @@ class Engine:
                                 trial = {**st, "lut": fin.apply_step(st["lut"], dx)}
                                 if trial["lut"] == st["lut"]:
                                     break                      # 한 단계보다 작은 차이: 더 갈 수 없다
-                                write(c, trial)
+                                if not write(c, trial):
+                                    break                      # 걸리지 않은 값으로 재면 엉뚱한 반응을 배운다
                                 got = shoot("d")
                                 if got is None:
                                     break
@@ -863,17 +884,23 @@ class Engine:
                         r["status"] = "skip"
                         step()
                         continue
-                    write(c, st)
+                    if not write(c, st):
+                        write(c, st0)
+                        r["why"].append("write_failed")
+                        r["did"] = []
+                        r["status"] = "skip"
+                        step()
+                        continue
                     with self.lock:
                         self.store.cuts[c["key"]]["trim"] = st
                     r.update(status="fixed", after={k: now[k] for k in ("black", "black_rgb", "white", "con", "sat", "mid")}, trim=st)
                     changed += 1
                     step()
-                self.last_finish = dict(targets=tg, rows=rows, action=action, parts=parts, tint=tint, sat_top=sat_top,
+                self.last_finish = dict(targets=tg, rows=rows + prev_rows, action=action, parts=parts, tint=tint, sat_top=sat_top,
                                         enc=enc_box["enc"])
                 if action == "run":
                     skipped = sum(1 for r in rows if r["status"] == "skip")
-                    self._toast(f"마지막 다듬기: {changed}컷을 맞췄습니다" + (f", {skipped}컷은 그대로 뒀습니다" if skipped else "")
+                    self._toast(f"마지막 다듬기: {'고른 ' + str(len(fix_keys)) + '컷 중 ' if fix_keys is not None else ''}{changed}컷을 맞췄습니다" + (f", {skipped}컷은 그대로 뒀습니다" if skipped else "")
                                 + (f". 0.5 가 CDL(Offset)에 쓴 값은 {legacy}컷에서 지웠습니다" if legacy else ""), "ok")
                 else:
                     self._toast(f"{len(rows)}컷을 쟀습니다", "ok")
@@ -896,6 +923,8 @@ class Engine:
         from .resolve import qc as qcm
         with self.lock:
             if self.session is None or self.store is None or self.job is not None:
+                if self.job is not None and self.store is not None:
+                    self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
                 return
             cuts = [c for c in self.cuts if keys is None or c["key"] in keys]
             if len(cuts) < 2:
@@ -953,6 +982,8 @@ class Engine:
         Resolve 화면으로 받아 둔 컷은 Resolve 에서 다시 받는다."""
         with self.lock:
             if self.store is None or self.job is not None:
+                if self.job is not None and self.store is not None:
+                    self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
                 return
             self.thumb_epoch += 1
             ks = [k for k in self.by_key if keys is None or k in keys]
@@ -986,6 +1017,8 @@ class Engine:
         from .color import fit
         with self.lock:
             if self.session is None or self.store is None or self.job is not None:
+                if self.job is not None and self.store is not None:
+                    self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
                 return
             cuts = [c for c in self.cuts if (keys is None or c["key"] in keys) and c.get("id") in self.session._items]
             if not cuts:
@@ -1062,6 +1095,8 @@ class Engine:
         from .resolve import finish as fin
         with self.lock:
             if self.session is None or self.store is None or self.job is not None:
+                if self.job is not None and self.store is not None:
+                    self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
                 return
             label = self.store.settings["grain_label"].strip().lower()
             cuts = [(c, [i + 1 for i, lb in enumerate(c.get("labels") or []) if lb.startswith(label)]) for c in self.cuts]
@@ -1899,7 +1934,8 @@ class Engine:
                     "thumb": f"thumb/{thumb}?v={entry.get('t', 0) if entry.get('thumb') else 'q'}.{self.thumb_epoch}" if thumb else None,
                     "rthumb": ({"url": f"thumb/{c['rthumb']['name']}?v={c['rthumb'].get('t', 0)}.{self.thumb_epoch}",
                                 "lut": f"thumb/{c['rthumb']['lut']}?v={c['rthumb'].get('t', 0)}" if c["rthumb"].get("lut") else None,
-                                "stale": c["rthumb"].get("sig") != self._rthumb_sig(k)}
+                                "stale": c["rthumb"].get("sig") != (sig_now := self._rthumb_sig(k)),
+                                "now": hashlib.sha1(sig_now.encode()).hexdigest()[:10]}
                                if c.get("rthumb") else None),
                     "qc": [i for i in (self.last_qc or {}).get("issues", []) if k in i["keys"]],
                     "thumb_head": f"thumb/{entry['thumb_h']}?v={entry.get('t', 0)}" if entry.get("thumb_h") else None,
