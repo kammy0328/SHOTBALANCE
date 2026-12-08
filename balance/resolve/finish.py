@@ -36,6 +36,7 @@ TINT_DEAD = 0.0015
 CON_TOL = 0.30            # 대비: 기준과 30% 넘게 다르면 다른 장면으로 본다
 CON_DEAD = 0.03           # 3% 안은 이미 맞은 것으로 본다
 SAT_OVER = 1.04           # 상한을 이 배율 넘게 넘는 컷만 누른다
+CON_SRC_MIN = 0.03        # 원본의 미드톤 폭이 이보다 좁으면 (평평한 화면) 대비를 견주지 않는다
 GROUP_MIN = 3             # 그룹 기준을 쓰려면 잰 컷이 이만큼 있어야 한다
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 
@@ -66,8 +67,31 @@ def load(path) -> np.ndarray | None:
         img = None
     if img is None or img.ndim < 3:
         return None
-    scale = 65535.0 if img.dtype == np.uint16 else 255.0
-    return img[:, :, 2::-1].astype(np.float64) / scale
+    if img.dtype == np.uint16:
+        scale = 65535.0
+    elif img.dtype.kind == "f":
+        scale = 1.0                                       # 32비트 float TIFF / EXR
+    else:
+        scale = 255.0
+    return np.nan_to_num(img[:, :, 2::-1].astype(np.float64) / scale, nan=0.0, posinf=1.0, neginf=0.0)
+
+
+def src_con(tile) -> float | None:
+    """원본 프레임(ShotBalance 미리보기 로그)의 미드톤 폭. 그레이딩된 화면의 대비(con)를 이 값으로 나누면
+    '그레이딩이 미드톤을 얼마나 세웠는가' 가 된다: 넓은 샷 · 클로즈업처럼 내용이 달라도 견줄 수 있다.
+    화면이 거의 평평해서 믿을 수 없으면 None."""
+    if tile is None:
+        return None
+    y = np.asarray(tile, np.float64)[..., :3] @ LUMA
+    p25, p75 = np.percentile(y, (25, 75))
+    w = float(p75 - p25)
+    return w if w >= CON_SRC_MIN else None
+
+
+def grade_con(m: dict) -> float | None:
+    """그레이딩의 미드톤 대비 (화면의 미드톤 폭 / 원본의 미드톤 폭). 원본이 없으면 None."""
+    s = m.get("src_con")
+    return float(m["con"] / s) if s else None
 
 
 def measure(rgb: np.ndarray) -> dict:
@@ -126,9 +150,15 @@ def _target(rows: list[dict], tint_mode: str, sat_q: float) -> dict:
     seen = [float(v) for v in np.median([np.asarray(r["black_rgb"]) - r["black"] for r in ok], axis=0)] if len(ok) >= 2 else None
     return dict(black=float(np.median([r["black"] for r in ok])) if len(ok) >= 2 else None,
                 white=float(np.median([r["white"] for r in rows])) if len(rows) >= 2 else None,
-                con=float(np.median([r["con"] for r in rows])) if len(rows) >= GROUP_MIN else None,
+                con=_con_target(rows),
                 tint=(seen or [0.0, 0.0, 0.0]) if tint_mode == "match" else [0.0, 0.0, 0.0], tint_seen=seen,
                 sat=float(np.quantile([r["sat"] for r in rows], sat_q)) if len(rows) >= 4 else None, n=len(rows))
+
+
+def _con_target(rows: list[dict]) -> float | None:
+    """그레이딩의 미드톤 대비(grade_con)의 중앙값. 원본과 견줄 수 있는 컷이 GROUP_MIN 개 이상일 때만."""
+    g = [v for v in (grade_con(r) for r in rows) if v]
+    return float(np.median(g)) if len(g) >= GROUP_MIN else None
 
 
 def targets(rows: list[dict], tint_mode: str = "neutral", sat_q: float = 0.75) -> dict:
@@ -144,6 +174,11 @@ def targets(rows: list[dict], tint_mode: str = "neutral", sat_q: float = 0.75) -
         if len(rs) >= GROUP_MIN:
             t = _target(rs, tint_mode, sat_q)
             t["sat"] = out["all"]["sat"]
+            for f in ("black", "white", "tint_seen"):          # 그룹 안에서 정할 수 없는 것은 전체 기준을 쓴다
+                if t[f] is None:
+                    t[f] = out["all"][f]
+            if tint_mode == "match" and t["tint_seen"] is not None:
+                t["tint"] = list(t["tint_seen"])
             out["groups"][gid] = t
     return out
 
@@ -194,12 +229,15 @@ def plan(lv: dict, tg: dict, parts, slack: float = 1.0) -> dict:
     if "contrast" in parts:
         if tc is None:
             why.append("no_group")
-        elif lv["con"] > 1e-3:
-            rel = tc / lv["con"] - 1.0
+        elif not grade_con(lv):
+            why.append("no_source")
+        else:
+            gc = grade_con(lv)
+            rel = tc / gc - 1.0
             if abs(rel) > CON_TOL:
                 why.append("con_far")
             elif abs(rel) > CON_DEAD * slack:
-                goal["con"] = tc
+                goal["con"] = lv["con"] * tc / gc          # 화면에서 잴 미드톤 폭으로 바꿔 둔다
     if "sat" in parts and tg.get("sat") and lv["sat"] > tg["sat"] * (1 + (SAT_OVER - 1) * slack):
         goal["sat"] = tg["sat"]
     return dict(goal=goal, why=why)

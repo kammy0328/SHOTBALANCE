@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import queue
 import threading
@@ -588,9 +589,44 @@ class Engine:
             st = self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))
             if enc_box["enc"] and st["lut"]["enc"] != enc_box["enc"]:
                 st["lut"] = finlut.empty(enc_box["enc"])     # 노드 위치가 바뀌었다: 예전 곡선은 뜻이 달라진다
+            if action == "run":
+                # 0.5 는 블랙을 CDL(Offset · Slope)로 맞췄다. 로그 노드의 Offset 은 화면 전체를 움직이므로 지우고
+                # 어두운 쪽에만 걸리는 곡선으로 다시 맞춘다
+                st["slope"], st["offset"] = 1.0, [0.0, 0.0, 0.0]
             return st
+
+        # 컷마다 잴 프레임: 필름스트립에서 컷 가운데에 가장 가까운 프레임 (원본과 같은 프레임을 견줘 대비를 잰다)
+        frames: dict[str, tuple] = {}
+        for c in cuts:
+            entry = self.store.analysis.get(c["key"]) or {}
+            strip = ((entry.get("a") or {}).get("strip")) or []
+            sp = self.thumb_path(entry["thumb_s"]) if entry.get("thumb_s") else None
+            if strip and sp is not None:
+                kk = min(range(len(strip)), key=lambda i: abs(strip[i] - 0.5))
+                dur = max(1, int(c.get("dur") or 1))
+                frames[c["id"]] = (int(round(strip[kk] * (dur - 1))), sp, len(strip), kk)
+
+        def go(c) -> bool:
+            f = frames.get(c["id"])
+            return self.session.goto_pos(c["id"], f[0]) if f else self.session.goto(c["id"])
+
+        def source_con(c):
+            f = frames.get(c["id"])
+            if not f:
+                return None
+            from .color import fit
+            return fin.src_con(fit.strip_tile(f[1], f[2], f[3]))
+
+        # 고른 컷만 다듬을 때: 고르지 않은 컷은 지난번에 잰 값을 기준에 함께 넣는다 (두세 컷끼리 기준을 정하지 않게)
+        prev_rows = []
+        if keys is not None and self.last_finish:
+            mine = {c["key"] for c in cuts}
+            live = {c["key"]: c for c in self.cuts}
+            prev_rows = [dict(r, group=self.store.cuts.get(r["key"], {}).get("group")) for r in self.last_finish.get("rows", [])
+                         if r["key"] not in mine and r["key"] in live]
         made: set[str] = set()
         created: set[str] = set()
+        legacy = 0
 
         def write(c, st) -> bool:
             ok = self.session.write_cdl(c["id"], label, (st["slope"],) * 3, tuple(st["offset"]))
@@ -629,6 +665,7 @@ class Engine:
             return best, shots[best]
 
         def run():
+            nonlocal legacy
             rows: list[dict] = []
             try:
                 self.session.open_color_page()
@@ -649,7 +686,7 @@ class Engine:
                     self.session.refresh_luts()
                     try:
                         for c in cuts[:8]:
-                            if not self.session.goto(c["id"]):
+                            if not go(c):
                                 continue
                             st = self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))
                             self.session.write_cdl(c["id"], label, (st["slope"],) * 3, tuple(st["offset"]))
@@ -671,18 +708,24 @@ class Engine:
                 for c in cuts:
                     if self.job["cancel"]:
                         return
-                    if not self.session.goto(c["id"]):
+                    if not go(c):
                         step()
                         continue                           # 타임라인에서 사라진 컷
-                    write(c, state_of(c))
+                    st_now = state_of(c)
+                    old = self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))
+                    if action == "run" and (old["slope"] != 1.0 or any(old["offset"])):
+                        legacy += 1
+                        with self.lock:                     # 예전 CDL 값을 지운 것을 기록 (맞추지 않고 넘어가도)
+                            self.store.cuts[c["key"]]["trim"] = None if finlut.is_identity(st_now["lut"]) else st_now
+                    write(c, st_now)
                     lv = shoot()
                     if lv is None and not rows and c is cuts[0]:
                         raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지, 뷰어에 그림이 보이는지 확인하세요")
                     if lv is not None:
                         rows.append(dict(key=c["key"], id=c["id"], index=c["index"], group=group_of.get(c["id"]),
-                                         **lv, status="same", why=[], did=[]))
+                                         **lv, src_con=source_con(c), status="same", why=[], did=[]))
                     step()
-                tg = fin.targets(rows, tint, sat_q)
+                tg = fin.targets(rows + prev_rows, tint, sat_q)
                 by = {c["id"]: c for c in cuts}
                 changed = 0
                 # 2) 기준에서 벗어난 컷만 맞춘다
@@ -702,7 +745,7 @@ class Engine:
                             step()
                         continue
                     st, now = {**st0, "lut": dict(st0["lut"])}, r
-                    self.session.goto(c["id"])
+                    go(c)
                     try:
                         # 2-1) 하이라이트 롤오프: 기준보다 밝은 화이트를 미드톤은 그대로 두고 내린다
                         if goal["rolloff"] is not None:
@@ -730,10 +773,19 @@ class Engine:
                         if any(v is not None for v in cont.values()):
                             free = ([0, 1, 2] if (cont["black"] is not None or cont["tint"] is not None) else []) \
                                 + ([3] if cont["white"] is not None else []) + ([4] if cont["con"] is not None else [])
+                            # 대비를 바꾸면 블랙 · 화이트 근처도 조금 따라 움직인다. 그 끝을 처음 자리에 붙잡아 두도록
+                            # lift · gain 도 함께 움직이게 둔다 (맞추는 항목은 아니다)
+                            holds = []
+                            if cont["con"] is not None:
+                                holds = ([0, 1, 2] if now["black_ok"] and 0 not in free else []) \
+                                    + ([3] if now["white"] < fin.WHITE_CLIP and 3 not in free else [])
                             probes = {}
+                            if cont["con"] is not None and not st["lut"]["con"]:
+                                # 대비는 이 컷의 밝기 중앙값을 기준으로 바꾼다: 노출(미드톤의 높이)이 움직이지 않는다
+                                st = {**st, "lut": {**st["lut"], "pv": finlut.pivot_index(now["mid"])}}
                             write(c, st)
                             for key, cols in (("lift", (0, 1, 2)), ("gain", (3,)), ("con", (4,))):
-                                if not any(k in free for k in cols):
+                                if not any(k in free + holds for k in cols):
                                     continue
                                 q = dict(st["lut"])
                                 q[key] = [v + fin.PROBE["lift"] for v in q["lift"]] if key == "lift" else q[key] + fin.PROBE[key]
@@ -746,12 +798,14 @@ class Engine:
                             free = fin.responsive(J, free)
                             if len(free) < len(asked):
                                 r["why"].append("no_response")
+                            if free:
+                                free = sorted(free + fin.responsive(J, holds))
                             moved = False
                             start = (st, now)
                             ref = now                                  # 맞추지 않는 항목은 이 값에 붙잡아 둔다
                             cgoal = {**goal, "rolloff": None, "sat": None}
                             best = (fin.score(fin.residual(now, cgoal, ref), now), st, now)
-                            for n in range(4):
+                            for n in range(6):
                                 e = fin.residual(now, cgoal, ref)
                                 done = (np.nan_to_num(np.abs(e[:3]), nan=0).max() <= fin.TINT_DEAD
                                         and np.nan_to_num(abs(e[3]), nan=0) <= fin.WHITE_DEAD
@@ -763,7 +817,13 @@ class Engine:
                                 # 한 번에 범위를 넘는 값이 필요하다면 그 곡선으로는 맞출 수 없는 화면이다 (반응이 너무 약하다).
                                 # 끝까지 밀어붙이지 않고 그 항목을 빼고 다시 푼다
                                 while dx is not None and n == 0:
-                                    over = [f for f in free if abs(dx[f]) > fin.RANGE[f]]
+                                    # 범위를 조금 넘는 것은 범위 끝까지만 맞춘다 (반쯤이라도 낫다). 몇 배를 넘으면 반응을 잘못 잰 것이다
+                                    over = [f for f in free if abs(dx[f]) > 3 * fin.RANGE[f] and f not in holds]
+                                    held_over = [f for f in free if abs(dx[f]) > fin.RANGE[f] and f in holds]
+                                    if held_over:              # 붙잡는 데 범위를 넘게 써야 하면 붙잡기를 포기한다
+                                        free = [f for f in free if f not in held_over]
+                                        dx = fin.solve(J, e, free, hold) if free else None
+                                        continue
                                     if not over:
                                         break
                                     free = [f for f in free if f not in over]
@@ -789,7 +849,7 @@ class Engine:
                                 write(c, st)
                             moved = moved and best[1] is not start[0]
                             if moved:
-                                lifted, gained, con_ok = bool({0, 1, 2} & set(free)), 3 in free, 4 in free
+                                lifted, gained, con_ok = bool({0, 1, 2} & set(free) - set(holds)), 3 in free and 3 not in holds, 4 in free
                                 r["did"] += [p for p, on in (("levels", (cont["black"] is not None and lifted) or (cont["white"] is not None and gained)),
                                                              ("tint", cont["tint"] is not None and lifted),
                                                              ("contrast", cont["con"] is not None and con_ok)) if on]
@@ -813,7 +873,8 @@ class Engine:
                                         enc=enc_box["enc"])
                 if action == "run":
                     skipped = sum(1 for r in rows if r["status"] == "skip")
-                    self._toast(f"마지막 다듬기: {changed}컷을 맞췄습니다" + (f", {skipped}컷은 그대로 뒀습니다" if skipped else ""), "ok")
+                    self._toast(f"마지막 다듬기: {changed}컷을 맞췄습니다" + (f", {skipped}컷은 그대로 뒀습니다" if skipped else "")
+                                + (f". 0.5 가 CDL(Offset)에 쓴 값은 {legacy}컷에서 지웠습니다" if legacy else ""), "ok")
                 else:
                     self._toast(f"{len(rows)}컷을 쟀습니다", "ok")
             except Exception as e:  # noqa: BLE001
@@ -856,11 +917,17 @@ class Engine:
                     if self.job["cancel"]:
                         return
                     got = {}
-                    for tag, pos in (("head", qcm.EDGE_IN), ("tail", -1 - qcm.EDGE_IN)):
+                    entry = self.store.analysis.get(c["key"]) or {}
+                    for tag, pos, src in (("head", qcm.EDGE_IN, "thumb_h"), ("tail", -1 - qcm.EDGE_IN, "thumb_t")):
                         if self.session.goto_pos(c["id"], pos):
                             rgb, _ = self._shoot(tmp, tag, wait)
                             if rgb is not None:
-                                got[tag] = fin.measure(rgb)
+                                m = fin.measure(rgb)
+                                # 원본의 같은 자리(첫 · 끝 프레임)와 견준 대비: 내용이 다른 컷끼리도 견줄 수 있다
+                                sp = self.thumb_path(entry[src]) if entry.get(src) else None
+                                sc = fin.src_con(fin.load(sp)) if sp is not None else None
+                                m["gcon"] = (m["con"] / sc) if sc else None
+                                got[tag] = m
                     if not got and not rows and c is cuts[0]:
                         raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지 확인하세요")
                     if got:
@@ -895,17 +962,22 @@ class Engine:
                 names = [entry.get(f) for f in ("thumb", "thumb_h", "thumb_t", "thumb_s")]
                 if self.by_key[k][0]["media_ok"] and (not entry or any(n and self.thumb_path(n) is None for n in names)):
                     gone.append(k)
-            again = [k for k in ks if self.store.cuts.get(k, {}).get("rthumb")]
             for k in gone:
                 self.store.analysis.pop(k, None)
         self._bump(save=False)
         if gone:
             self._toast(f"썸네일 파일이 없는 {len(gone)}컷을 다시 분석합니다")
             self.analyze_all()
-        elif again and self.session is not None:
-            self.grab_thumbs(again)
         else:
             self._toast("썸네일을 다시 불러왔습니다", "ok")
+
+    def _rthumb_sig(self, key: str) -> str:
+        """Resolve 화면 썸네일이 무엇을 보고 받은 것인가: ShotBalance 가 Resolve 에 쓸 값(노출 · 채도 · TRIM).
+        이 값이 바뀌면 받아 둔 그림은 오래된 것이다."""
+        from .color import finlut
+        t = self.store.cuts.get(key, {}).get("trim")
+        return json.dumps([[[round(float(x), 5) for x in v] for v in self._cdl(key)], self._lut(key),
+                           finlut.name(self._trim_state(t)["lut"]) if t else ""])
 
     # ============================================================ Resolve 썸네일
     def grab_thumbs(self, keys=None) -> None:
@@ -968,7 +1040,7 @@ class Engine:
                         lname = name.replace("_r.jpg", "_r.lut")
                         (tdir / lname).write_bytes(fit.pack(table))
                     with self.lock:
-                        self.store.cuts[k]["rthumb"] = {"name": name, "t": int(time.time()), "lut": lname}
+                        self.store.cuts[k]["rthumb"] = {"name": name, "t": int(time.time()), "lut": lname, "sig": self._rthumb_sig(k)}
                     n += 1
                     self.job["done"] += 1
                     self._bump(save=False)
@@ -1826,7 +1898,8 @@ class Engine:
                     "start": cut["start"], "dur": cut["dur"], "fps": cut["fps"], "group": gid,
                     "thumb": f"thumb/{thumb}?v={entry.get('t', 0) if entry.get('thumb') else 'q'}.{self.thumb_epoch}" if thumb else None,
                     "rthumb": ({"url": f"thumb/{c['rthumb']['name']}?v={c['rthumb'].get('t', 0)}.{self.thumb_epoch}",
-                                "lut": f"thumb/{c['rthumb']['lut']}?v={c['rthumb'].get('t', 0)}" if c["rthumb"].get("lut") else None}
+                                "lut": f"thumb/{c['rthumb']['lut']}?v={c['rthumb'].get('t', 0)}" if c["rthumb"].get("lut") else None,
+                                "stale": c["rthumb"].get("sig") != self._rthumb_sig(k)}
                                if c.get("rthumb") else None),
                     "qc": [i for i in (self.last_qc or {}).get("issues", []) if k in i["keys"]],
                     "thumb_head": f"thumb/{entry['thumb_h']}?v={entry.get('t', 0)}" if entry.get("thumb_h") else None,

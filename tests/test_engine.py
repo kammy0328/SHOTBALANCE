@@ -571,8 +571,13 @@ def test_finish_pass_on_graded_stills(eng):
     from balance.resolve import finish as fin
     from balance.resolve.mock import MockProject
     MockProject.finish_look = True
+    MockProject.render_shots = True      # 스틸에 실제 컷의 프레임: 원본과 견줘 대비를 잰다
     try:
         eng.session.resolve.page = "edit"
+        # 0.5 가 TRIM 의 CDL(Offset)에 써 둔 값: 0.6 은 지우고 곡선으로 다시 맞춘다
+        trims = [c for c in eng.state()["cuts"] if c["has_trim"]]
+        for c in trims[:3]:
+            eng.store.cuts[c["key"]]["trim"] = {"slope": 1.02, "offset": [0.01, 0.0, -0.01], "knee": 0, "ceil": 0}
         eng.finish("run")
         wait(lambda: eng.job is None and eng.last_finish is not None, 300)
         assert eng.session.resolve.page == "color"            # 스틸은 컬러 페이지에서만 나온다
@@ -597,7 +602,8 @@ def test_finish_pass_on_graded_stills(eng):
             if "levels" in r["did"] and r["black_ok"] and "black_far" not in r["why"]:
                 assert abs(a["black"] - t["black"]) < max(0.004, 0.4 * abs(r["black"] - t["black"])), r["index"]
             if "contrast" in r["did"]:
-                assert abs(a["con"] / t["con"] - 1) < max(0.03, 0.4 * abs(r["con"] / t["con"] - 1)), (r["index"], r["con"], a["con"], t["con"])
+                g0, g1 = r["con"] / r["src_con"], a["con"] / r["src_con"]       # 그레이딩의 대비 (원본의 미드톤 폭으로 나눈 것)
+                assert abs(g1 / t["con"] - 1) < max(0.03, 0.4 * abs(g0 / t["con"] - 1)), (r["index"], g0, g1, t["con"])
                 # 대비를 맞추면서 밝기 중앙값을 크게 옮기지 않았다
                 assert abs(np.log2(a["mid"] / r["mid"])) < 0.25, (r["index"], r["mid"], a["mid"])
         assert any(r["status"] == "skip" and r["why"] for r in rows)       # 건드리지 않은 컷에는 이유가 있다
@@ -605,6 +611,12 @@ def test_finish_pass_on_graded_stills(eng):
         it = eng.session._items[did("contrast")[0]["id"]]
         k = it.graph.labels.index("TRIM") + 1
         assert it.cdls[k]["Offset"].split() == ["0.000000"] * 3 and it.cdls[k]["Slope"].split() == ["1.000000"] * 3
+        for c in trims[:3]:
+            x = eng.session._items[c["id"]]
+            kk = x.graph.labels.index("TRIM") + 1
+            assert x.cdls[kk]["Offset"].split() == ["0.000000"] * 3 and x.cdls[kk]["Slope"].split() == ["1.000000"] * 3
+            t = eng.store.cuts[c["key"]].get("trim")
+            assert t is None or (t["slope"] == 1.0 and not any(t["offset"]))
         path = it.graph.luts[k]
         assert f["enc"] == "i"                                 # 가짜 Resolve 의 TRIM 은 로그에 있다: 알아냈다
         assert path.startswith("ShotBalance/SB_fin_i_") and (eng.lut_root / path).is_file()
@@ -626,6 +638,7 @@ def test_finish_pass_on_graded_stills(eng):
         wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
         assert it.graph.luts[k] == ""
     finally:
+        MockProject.render_shots = False
         MockProject.finish_look = False
 
 
@@ -634,6 +647,7 @@ def test_finish_when_trim_sits_after_the_output_transform(eng):
     from balance.resolve import finish as fin
     from balance.resolve.mock import MockProject
     MockProject.finish_look = True
+    MockProject.render_shots = True      # 스틸에 실제 컷의 프레임: 원본과 견줘 대비를 잰다
     MockProject.trim_display = True
     try:
         eng.finish("run", parts=["levels", "tint", "contrast"])
@@ -646,12 +660,14 @@ def test_finish_when_trim_sits_after_the_output_transform(eng):
             if "tint" in r["did"]:
                 assert np.max(np.abs(np.asarray(a["black_rgb"]) - a["black"])) < max(0.0025, 0.4 * np.max(np.abs(np.asarray(r["black_rgb"]) - r["black"])))
             if "contrast" in r["did"]:
-                assert abs(a["con"] / t["con"] - 1) < max(0.03, 0.4 * abs(r["con"] / t["con"] - 1))
+                g0, g1 = r["con"] / r["src_con"], a["con"] / r["src_con"]
+                assert abs(g1 / t["con"] - 1) < max(0.03, 0.4 * abs(g0 / t["con"] - 1))
         it = next(x for x in eng.session._items.values() if "TRIM" in x.graph.labels and x.graph.luts.get(x.graph.labels.index("TRIM") + 1))
         assert "/SB_fin_d_" in it.graph.luts[it.graph.labels.index("TRIM") + 1]
         eng.finish("reset")
         wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
     finally:
+        MockProject.render_shots = False
         MockProject.finish_look = False
         MockProject.trim_display = False
 
@@ -704,6 +720,10 @@ def test_resolve_thumbnails_and_reload(eng):
         wait(lambda: eng.job is None and all(c["rthumb"] for c in eng.state()["cuts"] if c["key"] in keys), 120)
         s = eng.state()
         c = next(c for c in s["cuts"] if c["key"] == keys[0])
+        assert c["rthumb"]["stale"] is False
+        eng.store.cuts[keys[1]]["trim"] = {"slope": 1.0, "offset": [0, 0, 0], "lut": {"lift": [4, 0, 0], "enc": "i"}}
+        assert next(x for x in eng.state()["cuts"] if x["key"] == keys[1])["rthumb"]["stale"] is True    # 받은 뒤에 값이 바뀌었다
+        eng.store.cuts[keys[1]]["trim"] = None
         assert c["rthumb"]["lut"] and eng.thumb_path(c["rthumb"]["url"].split("?")[0][6:]) is not None
         raw = eng.thumb_path(c["rthumb"]["lut"].split("?")[0][6:]).read_bytes()
         size = raw[0]
@@ -759,3 +779,33 @@ def test_grain_levels_follow_measured_noise(eng):
             assert [en.get(i) for i in r["nodes"]] == [n == r["level"] for n in range(1, len(r["nodes"]) + 1)]
     finally:
         MockProject.finish_look = False
+
+
+def test_qc_is_robust_on_flat_frames_and_groups_one_line_per_boundary():
+    """평평한 화면(대비 · 채도가 거의 0)에서 비율이 수백 % 로 부풀지 않고, 한 경계에서 여러 가지가 튀면 한 줄로 묶는다."""
+    from balance.resolve import qc
+    m = lambda mid, con, sat, cast=(0, 0), g=None: dict(mid=mid, con=con, sat_mid=sat, cast=list(cast), gcon=g)   # noqa: E731
+    rows = [dict(key="a", index=1, group="g", start=0, head=m(.4, .004, .002), tail=m(.4, .004, .002)),
+            dict(key="b", index=2, group="g", start=10, head=m(.4, .03, .012), tail=m(.4, .03, .012))]
+    iss = qc.review(rows, "normal")
+    assert all(abs(i["value"]) < 1.0 for i in iss if i["what"] in ("contrast", "sat")), iss
+    rows[1]["head"] = m(.8, .2, .1, (0.03, 0))
+    rows[0]["tail"] = m(.4, .2, .05)
+    iss = [i for i in qc.review(rows, "normal") if i["kind"] == "jump"]
+    assert len(iss) == 1 and set(iss[0]["whats"]) >= {"exposure", "sat", "color"} and iss[0]["level"] == "error"
+    assert iss[0]["text"].startswith("01 → 02") and iss[0]["text"].count(",") >= 2
+    # 원본과 견준 대비가 같으면 화면의 미드톤 폭이 달라도 (넓은 샷 · 클로즈업) 대비로 잡지 않는다
+    rows[0]["tail"] = m(.4, .10, .05, g=1.5)
+    rows[1]["head"] = m(.4, .25, .05, g=1.52)
+    assert not [i for i in qc.review(rows, "strict") if "contrast" in i["whats"]]
+
+
+def test_still_loader_reads_float_tiff(tmp_path):
+    import cv2
+    from balance.resolve import finish as fin
+    img = np.zeros((8, 8, 3), np.float32)
+    img[..., 2] = 0.5                                    # BGR: 빨강 0.5
+    p = tmp_path / "f.tif"
+    assert cv2.imwrite(str(p), img)
+    rgb = fin.load(p)
+    assert rgb is not None and abs(rgb[0, 0, 0] - 0.5) < 1e-6 and rgb[0, 0, 1] == 0

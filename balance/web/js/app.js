@@ -11,6 +11,7 @@ const flash = (el, cls, ms = 700) => { el.classList.remove(cls); void el.offsetW
 
 const ui = {
   st: null, sel: new Set(), faceSel: new Set(), anchor: null,
+  rAsked: new Set(), rBusy: false,
   src: (() => { try { return localStorage.getItem("sb.src") === "resolve" ? "resolve" : "sb"; } catch { return "sb"; } })(), filter: "all", scope: "cut", compare: false, size: "m",
   view: "cut", sort: "time", edge: null, pairs: new Map(), pairList: [],
   cards: new Map(), chips: new Map(), byId: new Map(), groups: new Map(),
@@ -120,6 +121,17 @@ function renderBar() {
   $("#btn-qc").classList.toggle("has-issues", qn > 0);
   $("#btn-qc").disabled = !c.project || !!st.job;
   $$("#seg-src button").forEach((b) => b.classList.toggle("is-on", b.dataset.v === ui.src));
+  // Resolve 화면 보기: Resolve 에 이미 쓴 값이 받아 둔 그림과 다르면 (적용 · 마지막 다듬기 뒤) 그 컷만 다시 받는다
+  if (ui.src === "resolve" && c.project && !st.job && !ui.rBusy) {
+    const want = [...new Set(st.cuts.filter((x) => x.rthumb && x.rthumb.stale && !x.pending).map((x) => x.key))]
+      .filter((k) => !ui.rAsked.has(k + st.cuts.find((x) => x.key === k).rthumb.url));
+    if (want.length) {
+      want.forEach((k) => ui.rAsked.add(k + st.cuts.find((x) => x.key === k).rthumb.url));
+      ui.rBusy = true;
+      setTimeout(() => { ui.rBusy = false; }, 1500);
+      act("thumbs/resolve", { keys: want });
+    }
+  }
 
   const job = st.job, btn = $("#btn-match");
   app.classList.toggle("is-busy", !!job || status === "connecting");
@@ -307,7 +319,8 @@ function renderGrid() {
     }
 
     // 썸네일: Resolve 화면으로 보기를 골랐고 받아 둔 그림이 있으면 그것을 그대로, 아니면 원본에 보정값을 입혀서
-    const useR = ui.src === "resolve" && c.rthumb && !ui.compare;
+    // 받은 뒤에 값이 바뀌었으면(오래된 그림) 바뀐 값이 보이도록 ShotBalance 의 그림으로 그린다
+    const useR = ui.src === "resolve" && c.rthumb && !c.rthumb.stale && !ui.compare;
     thumbs.setSource(c.id, useR ? c.rthumb.url : c.thumb);
     thumbs.setRaw(c.id, useR, useR ? c.rthumb.lut : null);
     card.el.classList.toggle("is-rthumb", !!useR);
@@ -814,7 +827,7 @@ function peopleAct(action) {
 
 /* ────────────────────────────────────────────────────── 마지막 다듬기 */
 const FIN_WHY = { no_black: "화면에 블랙이 없음", black_far: "블랙이 많이 다름", white_far: "화이트가 많이 다름", white_clip: "화이트 클리핑",
-  tint_far: "블랙의 색이 큼 (조명색으로 봄)", no_response: "곡선으로 맞출 수 없는 화면", no_group: "대비: 그룹이 없음", con_far: "대비가 많이 다름" };
+  tint_far: "블랙의 색이 큼 (조명색으로 봄)", no_response: "곡선으로 맞출 수 없는 화면", no_group: "대비: 그룹이 없음", no_source: "대비: 원본 프레임이 없음", con_far: "대비가 많이 다름" };
 const FIN_PART = { levels: "레벨", tint: "블랙 색", contrast: "대비", rolloff: "롤오프", sat: "채도" };
 const FIN_PARTS = [
   ["levels", "블랙 · 화이트 레벨", "전체 중앙값에서 조금 벗어난 컷의 블랙과 화이트를 맞춥니다"],
@@ -884,7 +897,7 @@ const QC_KIND = { jump: "경계에서 튐", outlier: "그룹 안에서 혼자 �
 function qcPop() {
   const st = ui.st, q = st.qc, strict = ui.qcStrict || "normal";
   const issues = q ? q.issues : [];
-  const byWhat = (w) => issues.filter((i) => i.what === w).length;
+  const byWhat = (w) => issues.filter((i) => (i.whats || [i.what]).includes(w)).length;
   const list = issues.map((i, n) => `<button class="qc-item ${i.level === "error" ? "is-err" : ""}" data-i="${n}">
       <span class="qc-dot"></span><span class="qc-text">${F.esc(i.text)}</span><small>${QC_KIND[i.kind]}</small></button>`).join("");
   const p = h("div", "pop is-wide is-sug is-fin", `<h3>검수</h3>
@@ -1291,7 +1304,7 @@ function wire() {
     ui.src = b.dataset.v;
     try { localStorage.setItem("sb.src", ui.src); } catch { /* 저장 못 해도 된다 */ }
     if (ui.src === "resolve") {
-      const miss = ui.st.cuts.filter((c) => !c.rthumb && c.node !== undefined).map((c) => c.key);
+      const miss = ui.st.cuts.filter((c) => !c.rthumb && c.media_ok).map((c) => c.key);
       if (miss.length && ui.st.conn.project) { act("thumbs/resolve", { keys: [...new Set(miss)] }); toast(`Resolve 에서 ${new Set(miss).size}컷의 화면을 받습니다. 끝날 때까지 Resolve 를 건드리지 마세요`); }
     }
     render();
@@ -1300,7 +1313,7 @@ function wire() {
     const keys = selKeys();
     if (ui.src === "resolve" && ui.st.conn.project) {
       act("thumbs/resolve", { keys: keys.length ? keys : null });
-      toast(`Resolve 에서 ${keys.length || "모든 "}${keys.length ? "컷" : "컷"}의 화면을 다시 받습니다`);
+      toast(keys.length ? `Resolve 에서 고른 ${keys.length}컷의 화면을 다시 받습니다` : "Resolve 에서 모든 컷의 화면을 다시 받습니다");
     } else {
       act("thumbs/reload", { keys: keys.length ? keys : null });
     }

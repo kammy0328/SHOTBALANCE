@@ -5,7 +5,8 @@ Offset 은 화면 전체의 노출(채널별이면 화이트밸런스)을, Slope
 
 순서                     하는 일                                         건드리는 구간
   1. lift (채널별)        블랙 레벨과 블랙에 낀 색                         어두운 쪽. 밝기 LIFT_TO 에서 0 이 된다
-  2. contrast (밝기)      미드톤 대비. 0 과 1 은 고정, PIVOT 에서 0         양 끝으로 갈수록 작아진다
+  2. contrast (밝기)      미드톤 대비. 0 과 1 은 고정, 기준 밝기(pv)에서 0   양 끝으로 갈수록 작아진다
+                         기준은 컷의 밝기 중앙값에 둔다 (대비를 바꿔도 노출이 움직이지 않게)
   3. gain (밝기)          화이트 레벨 (올리기)                             밝은 쪽. 밝기 GAIN_FROM 아래는 0
   4. shoulder (밝기)      하이라이트 롤오프 (내리기)                       무릎 위
   5. limit_sat            채도 상한                                       색의 세기가 무릎을 넘는 곳
@@ -33,11 +34,18 @@ GAIN_FROM = 0.40           # gain 이 시작되는 밝기
 KNEES = (None,) + tuple(round(0.60 * 0.92 ** n, 4) for n in range(30))          # 0.60 … 0.053
 CEILS = (None,) + tuple(round(1.0 - 0.0125 * n, 4) for n in range(1, 53))        # 0.9875 … 0.35
 LIFT_STEP = 0.0005         # 채널별 lift (코드값)
-LIFT_MAX = 80              # ±0.04
+LIFT_MAX = 120             # ±0.06
 GAIN_STEP = 0.002          # 화이트 gain
 GAIN_MAX = 60              # ±0.12
 CON_STEP = 0.005           # 대비
-CON_MAX = 60               # ±0.30 (이 안에서 곡선이 뒤집히지 않는다)
+CON_MAX = 60               # ±0.30 (PIVOTS 안의 어느 기준에서도 곡선이 뒤집히지 않는다)
+PIVOTS = tuple(round(0.20 + 0.025 * n, 3) for n in range(21))                   # 대비의 기준 밝기 0.20 … 0.70
+PV_DEFAULT = min(range(len(PIVOTS)), key=lambda i: abs(PIVOTS[i] - PIVOT))
+
+
+def pivot_index(mid: float) -> int:
+    """화면의 밝기 중앙값에 가장 가까운 대비 기준."""
+    return min(range(len(PIVOTS)), key=lambda i: abs(PIVOTS[i] - float(mid)))
 
 
 # ------------------------------------------------------------------ 인코딩
@@ -118,14 +126,16 @@ def limit_sat(code, knee):
 
 # ------------------------------------------------------------------ 매개변수
 def empty(enc: str = "d") -> dict:
-    return dict(lift=[0, 0, 0], con=0, gain=0, knee=0, ceil=0, enc=enc)
+    return dict(lift=[0, 0, 0], con=0, pv=PV_DEFAULT, gain=0, knee=0, ceil=0, enc=enc)
 
 
 def norm(p: dict | None) -> dict:
     """단계 값으로 정리한다 (범위 밖은 자른다)."""
     p = {**empty(), **(p or {})}
     c = lambda v, m: int(max(-m, min(m, int(round(v)))))      # noqa: E731
-    return dict(lift=[c(v, LIFT_MAX) for v in p["lift"]], con=c(p["con"], CON_MAX), gain=c(p["gain"], GAIN_MAX),
+    con = c(p["con"], CON_MAX)
+    pv = int(max(0, min(len(PIVOTS) - 1, int(p.get("pv", PV_DEFAULT))))) if con else PV_DEFAULT
+    return dict(lift=[c(v, LIFT_MAX) for v in p["lift"]], con=con, pv=pv, gain=c(p["gain"], GAIN_MAX),
                 knee=int(max(0, min(len(KNEES) - 1, p["knee"]))), ceil=int(max(0, min(len(CEILS) - 1, p["ceil"]))),
                 enc="i" if p.get("enc") == "i" else "d")
 
@@ -154,8 +164,8 @@ def apply(code, p: dict) -> np.ndarray:
         w = 1.0 - _smooth(u / LIFT_TO)
         out = out + w[..., None] * (np.asarray(q["lift"], np.float64) * LIFT_STEP)
     if q["con"]:
-        k = q["con"] * CON_STEP
-        out = _luma_op(out, enc, lambda u: u + k * (np.clip(u, 0, 1) - PIVOT) * 4.0 * np.clip(u, 0, 1) * (1.0 - np.clip(u, 0, 1)))
+        k, pv = q["con"] * CON_STEP, PIVOTS[q["pv"]]
+        out = _luma_op(out, enc, lambda u: u + k * (np.clip(u, 0, 1) - pv) * 4.0 * np.clip(u, 0, 1) * (1.0 - np.clip(u, 0, 1)))
     if q["gain"]:
         h = q["gain"] * GAIN_STEP
         # 화면의 흰색(u = 1) 위, 로그에만 있는 초과 밝기는 그대로 둔다 (넘친 값이 되돌릴 수 없게 커지지 않게)
@@ -173,7 +183,7 @@ def apply(code, p: dict) -> np.ndarray:
 def name(p: dict) -> str:
     q = norm(p)
     s = lambda v: f"{'m' if v < 0 else 'p'}{abs(v):02d}"       # noqa: E731
-    return (f"SB_fin_{q['enc']}_l{s(q['lift'][0])}{s(q['lift'][1])}{s(q['lift'][2])}_c{s(q['con'])}_g{s(q['gain'])}"
+    return (f"SB_fin_{q['enc']}_l{s(q['lift'][0])}{s(q['lift'][1])}{s(q['lift'][2])}_c{s(q['con'])}{'' if q['pv'] == PV_DEFAULT else f"v{q['pv']:02d}"}_g{s(q['gain'])}"
             f"_r{q['ceil']:02d}_s{q['knee']:02d}.cube")
 
 
