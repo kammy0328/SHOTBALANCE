@@ -1346,3 +1346,25 @@ def test_skin_fix_converges_when_neighbours_move_too(eng):
         eng.undo()
     eng.update_group(gid, method="level")
     wait(lambda: eng.job is None)
+
+
+def test_playhead_survives_closed_resolve(eng):
+    """Resolve 가 닫혀 API 가 예외를 던져도 재생헤드 읽기는 조용히 None 이고, 계속 못 읽으면 천천히 묻는다."""
+    class Dead:
+        def __getattr__(self, name):
+            def boom(*a):
+                raise RuntimeError("resolve gone")
+            return boom
+    s = eng.session
+    real = s.resolve
+    try:
+        s.resolve = Dead()
+        assert s.current_cut() is None
+        eng._ph_miss = 0
+        for _ in range(5):
+            eng._poll_playhead()
+        assert eng._ph_next > time.time() + 2.0
+    finally:
+        s.resolve = real
+        eng._ph_next = 0.0
+        eng._ph_miss = 0

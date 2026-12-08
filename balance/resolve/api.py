@@ -196,8 +196,8 @@ class ResolveSession:
         """Resolve 재생헤드 아래에 보이는 컷 (겹치면 위 트랙). 다른 타임라인을 보고 있거나 알 수 없으면 None."""
         if self._timeline is None or not self._spans:
             return None
-        pm = self.resolve.GetProjectManager()
-        project = pm.GetCurrentProject() if pm else None
+        pm = _call(self.resolve, "GetProjectManager")            # Resolve 가 꺼졌으면 예외 대신 None
+        project = _call(pm, "GetCurrentProject") if pm else None
         if project is None or _call(project, "IsRenderingInProgress", default=False):
             return None                                     # 렌더 중에는 Resolve 를 건드리지 않는다
         tl = _call(project, "GetCurrentTimeline", default=None)
