@@ -27,6 +27,8 @@ BLACK_TOL = 0.030         # 중앙값에서 이 안에 있는 블랙만 맞춘�
 WHITE_TOL = 0.060
 BLACK_DEAD = 0.002        # 이보다 작은 차이는 이미 맞은 것으로 본다
 WHITE_DEAD = 0.004
+ROLLOFF_MAX = 0.12        # 롤오프로 한 컷의 화이트를 내리는 양의 한계
+ROLLOFF_CLIP_MIN = 0.94   # 클리핑된 하이라이트는 이 아래로 내리지 않는다
 WHITE_CLIP = 0.985        # 화이트가 이 위면 클리핑된 것으로 본다
 TINT_TOL = 0.020          # 이보다 큰 블랙의 색은 색 끼임이 아니라 어두운 곳의 조명색으로 본다
 TINT_DEAD = 0.0015
@@ -137,7 +139,11 @@ def plan(lv: dict, tg: dict, parts) -> dict:
     if tw is not None:
         d = tw - lv["white"]
         if d < -WHITE_DEAD and "rolloff" in parts:
-            rolloff = tw                              # 기준보다 밝은 하이라이트는 미드톤을 건드리지 않고 롤오프로 내린다
+            # 기준보다 밝은 하이라이트는 미드톤을 건드리지 않고 롤오프로 내린다. 한 번에 너무 많이 내리지 않고,
+            # 클리핑된 면은 회색으로 보이지 않게 ROLLOFF_CLIP_MIN 아래로는 내리지 않는다
+            rolloff = max(tw, lv["white"] - ROLLOFF_MAX, ROLLOFF_CLIP_MIN if lv["white"] >= WHITE_CLIP else 0.0)
+            if lv["white"] - rolloff <= WHITE_DEAD:
+                rolloff = None
         elif "levels" in parts:
             if lv["white"] >= WHITE_CLIP:
                 why.append("white_clip")              # 클리핑된 화이트는 얼마나 넘쳤는지 알 수 없다

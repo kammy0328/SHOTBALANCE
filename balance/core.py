@@ -567,10 +567,11 @@ class Engine:
         tmp.mkdir(parents=True, exist_ok=True)
         state_of = lambda c: self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))       # noqa: E731
         made: set[str] = set()
+        created: set[str] = set()
 
         def write(c, st) -> bool:
             ok = self.session.write_cdl(c["id"], label, (st["slope"],) * 3, tuple(st["offset"]))
-            rel = luts.ensure_finish(self.lut_root, st["knee"], st["ceil"])
+            rel = luts.ensure_finish(self.lut_root, st["knee"], st["ceil"], created)
             if rel and rel not in made:
                 made.add(rel)
                 self.session.refresh_luts()               # 새로 만든 LUT 를 Resolve 가 알게 한다
@@ -646,6 +647,8 @@ class Engine:
                         break
                     c = by[r["id"]]
                     todo = fin.plan(r, tg, parts)
+                    if state_of(c)["ceil"]:
+                        todo["rolloff"] = None             # 이미 롤오프를 건 컷은 다시 돌려도 더 누르지 않는다 (지우고 다시 하면 된다)
                     r["why"] = todo["why"]
                     work = todo["db"] or todo["dw"] or todo["tint"] is not None or todo["rolloff"] is not None or todo["sat"] is not None
                     if action != "run" or not work:
@@ -745,7 +748,11 @@ class Engine:
                 self._toast(f"마지막 다듬기를 끝내지 못했습니다: {e}", "error")
             finally:
                 with self.lock:
+                    used = {finlut.name(t["knee"], t["ceil"]) for t in
+                            (self._trim_state(c.get("trim")) for c in self.store.cuts.values() if c.get("trim"))}
                     self.job = None
+                if luts.drop_unused_finish(self.lut_root, created, used):
+                    self.session.refresh_luts()
                 self._bump()
 
         self.rworker.submit(run)
@@ -830,9 +837,8 @@ class Engine:
                         set_level(by[r["id"]], r["nodes"], 0)
                 if not any(grains):
                     raise RuntimeError("그레인 노드를 켜도 화면이 변하지 않습니다 (Resolve 19 이상이 필요합니다)")
-                # 3) 목표: 원래 노이즈가 많은 편인 컷에 가장 약한 그레인을 얹은 정도
-                light = min(g for g in grains if g > 0)
-                target = float(np.sqrt(np.quantile([r["noise"] for r in rows], target_q) ** 2 + light ** 2))
+                # 3) 목표: 원래 노이즈가 많은 편인 컷의 질감. 그런 컷은 그대로 두고, 깨끗한 컷을 그쪽으로 끌어올린다
+                target = float(np.quantile([r["noise"] for r in rows], target_q))
                 for r in rows:
                     k = fin.choose_grain(r["noise"], grains[:len(r["nodes"])], target)
                     set_level(by[r["id"]], r["nodes"], k)
@@ -1595,6 +1601,7 @@ class Engine:
                     "edge": (a.get("edges") if a and not stale else None),
                     "fade": (a.get("fade") if a and not stale else None),
                     "noise": (a.get("stats", {}).get("noise") if a and not stale else None),
+                    "labels": cut.get("labels") or [],
                     "has_trim": st.settings["trim_label"].strip().lower() in (cut.get("labels") or []),
                     "trim": c.get("trim"),
                     "has_nr": st.settings["nr_label"].strip().lower() in (cut.get("labels") or []),

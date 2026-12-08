@@ -230,6 +230,7 @@ class MockProject:
 
     # 노드 점검용: 재생헤드에 있는 클립의 CDL 을 흉내 내 스틸을 만든다
     node_linear, lum_mix, node_dead = True, 0.0, False
+    finish_look = os.environ.get("BALANCE_DEMO_LOOK") == "1"      # 데모에서 마지막 다듬기를 눈으로 볼 때
 
     def ExportCurrentFrameAsStill(self, path):
         """재생헤드 프레임을 그려 내보낸다. 노드 순서: EXPOSURE(리니어 게인) → 룩 → TRIM(CDL, LUT) → 출력 변환 → 그레인.

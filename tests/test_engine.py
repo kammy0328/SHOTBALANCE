@@ -582,8 +582,9 @@ def test_finish_pass_on_graded_stills(eng):
         did = lambda part: [r for r in fixed if part in r["did"]]          # noqa: E731
         print("FIN", len(rows), len(fixed), {p: len(did(p)) for p in fin.PARTS}, {k: (round(v, 4) if isinstance(v, float) else v) for k, v in tg.items()})
         assert len(rows) >= 20 and all(len(did(p)) >= 2 for p in fin.PARTS)
-        for r in did("rolloff"):            # 기준보다 밝던 화이트가 기준 가까이로 내려왔다
-            assert r["after"]["white"] < r["white"] - 0.003 and abs(r["after"]["white"] - tg["white"]) < 0.035, r
+        for r in did("rolloff"):            # 기준보다 밝던 화이트가 목표 가까이로 내려왔다 (클리핑은 94% 까지만, 한 번에 12% 까지만)
+            goal = max(tg["white"], r["white"] - fin.ROLLOFF_MAX, fin.ROLLOFF_CLIP_MIN if r["white"] >= fin.WHITE_CLIP else 0)
+            assert r["after"]["white"] < r["white"] - 0.003 and abs(r["after"]["white"] - goal) < 0.035, (r["index"], r["white"], r["after"]["white"], goal)
         for r in did("sat"):                # 센 색이 상한 가까이로 내려왔고, 지나치게 누르지 않았다
             assert tg["sat"] * 0.90 < r["after"]["sat"] < min(r["sat"], tg["sat"] * 1.08), r
         for r in did("tint"):               # 블랙의 색이 빠졌다
@@ -600,6 +601,10 @@ def test_finish_pass_on_graded_stills(eng):
         it = eng.session._items[r0["id"]]
         path = it.graph.luts[it.graph.labels.index("TRIM") + 1]
         assert path.startswith("ShotBalance/SB_fin_s") and (eng.lut_root / path).is_file()
+        # 단계를 찾느라 만들었다가 쓰지 않은 LUT 는 남기지 않는다
+        on_disk = {q.name for q in (eng.lut_root / "ShotBalance").glob("SB_fin_*.cube")}
+        in_use = {x.graph.luts.get(x.graph.labels.index("TRIM") + 1, "").split("/")[-1] for x in eng.session._items.values() if "TRIM" in x.graph.labels} - {""}
+        assert on_disk == in_use, (on_disk - in_use, in_use - on_disk)
         s = eng.state()
         assert sum(1 for c in s["cuts"] if c["trim"]) == len(fixed)
         # 다시 돌리면 이미 맞춘 컷은 거의 건드리지 않는다
