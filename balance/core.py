@@ -88,6 +88,7 @@ class Engine:
         self.suggestions: list[list[str]] = []     # 그룹 제안 (저장하지 않는다)
         self.last_check: dict | None = None
         self.last_finish: dict | None = None       # 마지막 다듬기 결과 (저장하지 않는다)
+        self.last_grain: dict | None = None        # 그레인 맞추기 결과 (저장하지 않는다)
         self.version = 0
         self.undo_stack: list[dict] = []
         self.redo_stack: list[dict] = []
@@ -528,10 +529,25 @@ class Engine:
         self.rworker.submit(run)
 
     # ========================================================= 마지막 다듬기
-    def finish(self, action: str = "run", keys=None) -> None:
-        """그레이딩이 끝난 화면의 블랙 · 화이트 레벨을 재서 TRIM 노드로 맞춘다 (resolve/finish.py).
-        action: run = 재고 맞춘다, measure = 재기만 한다, reset = TRIM 에 쓴 값을 지운다."""
+    @staticmethod
+    def _trim_state(t) -> dict:
+        """컷에 저장해 둔 TRIM 값. (예전 형식 [slope, offset] 도 읽는다)"""
+        if isinstance(t, dict):
+            return dict(slope=float(t.get("slope", 1.0)), offset=[float(v) for v in t.get("offset", [0, 0, 0])],
+                        knee=int(t.get("knee", 0)), ceil=int(t.get("ceil", 0)))
+        if isinstance(t, (list, tuple)) and len(t) == 2:
+            return dict(slope=float(t[0]), offset=[float(t[1])] * 3, knee=0, ceil=0)
+        return dict(slope=1.0, offset=[0.0, 0.0, 0.0], knee=0, ceil=0)
+
+    def finish(self, action: str = "run", keys=None, parts=None, tint: str = "neutral", sat_top: float = 0.25) -> None:
+        """그레이딩이 끝난 화면을 스틸로 재서 TRIM 노드로 맞춘다 (resolve/finish.py).
+        action: run = 재고 맞춘다, measure = 재기만 한다, reset = TRIM 에 쓴 값을 지운다.
+        parts: 맞출 것 (levels · tint · rolloff · sat).  tint: neutral = 블랙을 무채색으로, match = 전체의 블랙 색에 맞춘다.
+        sat_top: 채도가 가장 높은 컷 중 얼마(비율)를 누를 것인가."""
         from .resolve import finish as fin
+        from .color import finlut
+        parts = [p for p in (parts or fin.PARTS) if p in fin.PARTS]
+        sat_q = float(min(max(1.0 - float(sat_top), 0.3), 0.95))
         with self.lock:
             if self.session is None or self.store is None or self.job is not None:
                 return
@@ -549,15 +565,18 @@ class Engine:
         wait = 0.0 if self.conn.get("demo") else 0.5              # 뷰어가 다시 그릴 시간
         tmp = self.cache / "finish"
         tmp.mkdir(parents=True, exist_ok=True)
+        state_of = lambda c: self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))       # noqa: E731
+        made: set[str] = set()
 
-        def trim_of(c):
-            t = self.store.cuts.get(c["key"], {}).get("trim")
-            return (float(t[0]), float(t[1])) if t else (1.0, 0.0)
+        def write(c, st) -> bool:
+            ok = self.session.write_cdl(c["id"], label, (st["slope"],) * 3, tuple(st["offset"]))
+            rel = luts.ensure_finish(self.lut_root, st["knee"], st["ceil"])
+            if rel and rel not in made:
+                made.add(rel)
+                self.session.refresh_luts()               # 새로 만든 LUT 를 Resolve 가 알게 한다
+            return self.session.write_lut(c["id"], label, rel) and ok
 
-        def write(c, slope, offset) -> bool:
-            return self.session.write_cdl(c["id"], label, (slope,) * 3, (offset,) * 3)
-
-        def shoot(c, tag):
+        def shoot(tag="a"):
             time.sleep(wait)
             p = tmp / f"{tag}.tif"
             p.unlink(missing_ok=True)
@@ -571,13 +590,33 @@ class Engine:
             self.job["done"] += 1
             self._bump(save=False)
 
+        def search(c, st, key, table_n, first, value_of, target, floor):
+            """LUT 단계(st[key])를 바꿔 가며 value_of(스틸) 가 target 에 닿는 단계를 찾는다. (단계, 그때의 스틸)"""
+            tried: dict[int, float] = {}
+            shots: dict[int, dict] = {}
+            i = first
+            for _ in range(7):
+                lv = shoot("s") if write(c, {**st, key: i}) else None
+                if lv is None:
+                    break
+                tried[i], shots[i] = value_of(lv), lv
+                if floor <= tried[i] <= target * 1.005 + 1e-4:
+                    break                              # 목표에 닿았다
+                i = fin.next_index(tried, target, table_n)
+                if i is None:
+                    break
+            if not tried:
+                return st[key], None
+            best = fin.best_index(tried, target, floor)
+            return best, shots[best]
+
         def run():
             rows: list[dict] = []
             try:
                 self.session.open_color_page()
                 if action == "reset":
                     for c in cuts:
-                        write(c, 1.0, 0.0)
+                        write(c, self._trim_state(None))
                         with self.lock:
                             self.store.cuts[c["key"]]["trim"] = None
                         step()
@@ -588,80 +627,224 @@ class Engine:
                 for c in cuts:
                     if self.job["cancel"]:
                         return
-                    s0, o0 = trim_of(c)
                     if not self.session.goto(c["id"]):
                         step()
                         continue                           # 타임라인에서 사라진 컷
-                    write(c, s0, o0)
-                    lv = shoot(c, "a")
+                    write(c, state_of(c))
+                    lv = shoot()
                     if lv is None and not rows and c is cuts[0]:
                         raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지, 뷰어에 그림이 보이는지 확인하세요")
                     if lv is not None:
-                        rows.append(dict(key=c["key"], id=c["id"], index=c["index"], **lv, status="same", why=[]))
+                        rows.append(dict(key=c["key"], id=c["id"], index=c["index"], **lv, status="same", why=[], did=[]))
                     step()
-                tb, tw = fin.targets(rows)
+                tg = fin.targets(rows, tint, sat_q)
                 by = {c["id"]: c for c in cuts}
                 changed = 0
-                # 2) 중앙값에서 조금 벗어난 컷만 맞춘다
+                # 2) 기준에서 벗어난 컷만 맞춘다
                 for r in rows:
                     if self.job["cancel"]:
                         break
                     c = by[r["id"]]
-                    db, dw, why = fin.wanted(r, tb, tw)
-                    r["why"] = why
-                    if action != "run" or (db == 0.0 and dw == 0.0):
-                        r["status"] = "skip" if why else "same"
+                    todo = fin.plan(r, tg, parts)
+                    r["why"] = todo["why"]
+                    work = todo["db"] or todo["dw"] or todo["tint"] is not None or todo["rolloff"] is not None or todo["sat"] is not None
+                    if action != "run" or not work:
+                        r["status"] = "skip" if todo["why"] else "same"
                         if action == "run":
                             step()
                         continue
-                    s0, o0 = trim_of(c)
+                    st0 = state_of(c)
+                    st, now = dict(st0), r
                     self.session.goto(c["id"])
                     try:
-                        write(c, s0, o0 + fin.PROBE_OFFSET)
-                        off = shoot(c, "b")
-                        write(c, s0 * (1 + fin.PROBE_SLOPE), o0)
-                        slo = shoot(c, "c")
-                        sol = fin.response(r, off, slo, s0) if off and slo else None
+                        # 2-1) 하이라이트 롤오프: 기준보다 밝은 화이트를 미드톤은 그대로 두고 내린다
+                        if todo["rolloff"] is not None:
+                            first = fin.guess_ceil(min(now["white"], 1.0), todo["rolloff"])
+                            i, lv = search(c, st, "ceil", len(finlut.CEILS), first, lambda m: m["white"],
+                                           todo["rolloff"], todo["rolloff"] - fin.WHITE_TOL / 2)
+                            if lv is not None and lv["white"] < now["white"] - fin.WHITE_DEAD / 2:
+                                st["ceil"], now = i, lv
+                                r["did"].append("rolloff")
+                            else:
+                                r["why"].append("no_response")
+                        # 2-2) 채도 상한: 기준보다 센 색만 부드럽게 누른다
+                        if todo["sat"] is not None:
+                            write(c, st)
+                            first = fin.guess_knee(max(now["csat"], 1e-3), todo["sat"] / max(now["sat"], 1e-6))
+                            i, lv = search(c, st, "knee", len(finlut.KNEES), first, lambda m: m["sat"],
+                                           todo["sat"], todo["sat"] * 0.93)
+                            if lv is not None and lv["sat"] < now["sat"] * 0.995:
+                                st["knee"], now = i, lv
+                                r["did"].append("sat")
+                            else:
+                                r["why"].append("no_response")
+                        # 2-3) 블랙 · 화이트 레벨과 블랙의 색: CDL
+                        if todo["db"] or todo["dw"] or todo["tint"] is not None:
+                            black_ok = "no_black" not in todo["why"]
+                            if black_ok:
+                                goal_l = now["black"] + todo["db"]
+                                cur = np.asarray(now["black_rgb"]) - now["black"]
+                                goal_rgb = goal_l + (np.asarray(todo["tint"]) if todo["tint"] is not None else cur)
+                            else:
+                                goal_rgb = None
+                            # 화이트: 롤오프로 맞춘 컷과 클리핑된 컷은 CDL 로 건드리지 않고 지금 값에 붙잡아 둔다
+                            goal_w = None if now["white"] >= fin.WHITE_CLIP else now["white"] + (0.0 if "rolloff" in r["did"] else todo["dw"])
+                            write(c, {**st, "offset": [v + fin.PROBE_OFFSET for v in st["offset"]]})
+                            off = shoot("b")
+                            write(c, {**st, "slope": st["slope"] * (1 + fin.PROBE_SLOPE)})
+                            slo = shoot("c")
+                            moved = False
+                            for n in range(3):
+                                if n:
+                                    eb = 0.0 if goal_rgb is None else float(np.max(np.abs(goal_rgb - np.asarray(now["black_rgb"]))))
+                                    ew = 0.0 if goal_w is None else abs(goal_w - now["white"])
+                                    if eb <= fin.TINT_DEAD and ew <= fin.WHITE_DEAD:
+                                        break
+                                sol = fin.solve_cdl(now, off, slo, st["slope"], goal_rgb, goal_w) if off and slo else None
+                                if sol is None:
+                                    break
+                                # 반응은 처음에 한 번만 재고(스틸 두 장), 그 뒤로는 같은 기울기로 남은 차이를 줄인다
+                                base_b, base_w = np.asarray(now["black_rgb"]), now["white"]
+                                slope, offset = fin.clamp(st["slope"] + sol[1], np.asarray(st["offset"]) + sol[0], st0["slope"], st0["offset"])
+                                trial = {**st, "slope": round(slope, 5), "offset": offset}
+                                write(c, trial)
+                                got = shoot("d")
+                                if got is None:
+                                    break
+                                # 탐침 스틸도 같은 만큼 옮겨 둔다 (기울기는 그대로라고 본다)
+                                shift_b, shift_w = np.asarray(got["black_rgb"]) - base_b, got["white"] - base_w
+                                off = {**off, "black_rgb": list(np.asarray(off["black_rgb"]) + shift_b), "white": off["white"] + shift_w}
+                                slo = {**slo, "black_rgb": list(np.asarray(slo["black_rgb"]) + shift_b), "white": slo["white"] + shift_w}
+                                st, now, moved = trial, got, True
+                            if moved:
+                                r["did"] += [p for p, on in (("levels", todo["db"] or todo["dw"]), ("tint", todo["tint"] is not None)) if on]
+                            else:
+                                r["why"].append("no_response")
                     except Exception:
-                        write(c, s0, o0)                       # 시험 값은 남기지 않는다
+                        write(c, st0)                          # 시험 값은 남기지 않는다
                         raise
-                    if sol is None:
-                        write(c, s0, o0)
-                        r["status"], r["why"] = "skip", why + ["no_response"]
+                    if not r["did"]:
+                        write(c, st0)
+                        r["status"] = "skip"
                         step()
                         continue
-                    # 반응이 곧은 선이 아니라서(블랙 근처가 특히) 한 번에 맞지 않는다. 다시 재서 두 번까지 더 다가간다
-                    # 맞추지 않는 쪽도 잴 수 있으면 지금 값에 붙잡아 둔다 (블랙을 옮기다 화이트가 따라 움직이지 않게).
-                    # 잴 수 없는 쪽(블랙이 없는 화면, 클리핑된 화이트)만 풀이에서 뺀다
-                    goal_b = None if "no_black" in why else r["black"] + db
-                    goal_w = None if "white_clip" in why else r["white"] + dw
-                    s1, o1, after = s0, o0, r
-                    for n in range(3):
-                        eb = None if goal_b is None else goal_b - after["black"]
-                        ew = None if goal_w is None else goal_w - after["white"]
-                        if n and abs(eb or 0.0) <= fin.BLACK_DEAD and abs(ew or 0.0) <= fin.WHITE_DEAD:
-                            break
-                        d_off, d_slo = fin.step(sol, eb, ew)
-                        s1, o1 = fin.clamp(s1 + d_slo, o1 + d_off, s0, o0)
-                        s1, o1 = round(s1, 5), round(o1, 5)
-                        write(c, s1, o1)
-                        got = shoot(c, "d")
-                        if got is None:
-                            break
-                        after = got
+                    write(c, st)
                     with self.lock:
-                        self.store.cuts[c["key"]]["trim"] = [s1, o1]
-                    r.update(status="fixed", black_after=after.get("black"), white_after=after.get("white"), slope=s1, offset=o1)
+                        self.store.cuts[c["key"]]["trim"] = st
+                    r.update(status="fixed", after=dict(black=now["black"], black_rgb=now["black_rgb"], white=now["white"], sat=now["sat"]),
+                             trim=st)
                     changed += 1
                     step()
-                self.last_finish = dict(black=tb, white=tw, rows=rows, action=action)
+                self.last_finish = dict(targets=tg, rows=rows, action=action, parts=parts, tint=tint, sat_top=sat_top)
                 if action == "run":
                     skipped = sum(1 for r in rows if r["status"] == "skip")
-                    self._toast(f"마지막 다듬기: {changed}컷을 맞췄습니다" + (f", {skipped}컷은 차이가 커서 그대로 뒀습니다" if skipped else ""), "ok")
+                    self._toast(f"마지막 다듬기: {changed}컷을 맞췄습니다" + (f", {skipped}컷은 그대로 뒀습니다" if skipped else ""), "ok")
                 else:
-                    self._toast(f"{len(rows)}컷의 블랙 · 화이트를 쟀습니다", "ok")
+                    self._toast(f"{len(rows)}컷을 쟀습니다", "ok")
             except Exception as e:  # noqa: BLE001
                 self._toast(f"마지막 다듬기를 끝내지 못했습니다: {e}", "error")
+            finally:
+                with self.lock:
+                    self.job = None
+                self._bump()
+
+        self.rworker.submit(run)
+
+    # ========================================================== 그레인 맞추기
+    def grain_auto(self, target_q: float = 0.85) -> None:
+        """컷마다 그레이딩된 화면의 노이즈를 재서, 전체 질감이 비슷해지도록 그레인 노드를 골라 켠다.
+        그레인 노드: 라벨이 설정의 그레인 라벨로 시작하는 노드들 (Grain, Grain 2, Grain 3 …). 뒤에 있는 것일수록 센 것으로 둔다.
+        한 컷에는 그중 하나만 켜거나 전부 끈다. API 로는 그레인의 양 자체를 바꿀 수 없어서, 세기가 다른 노드를 미리 만들어 두고 고른다."""
+        from .resolve import finish as fin
+        with self.lock:
+            if self.session is None or self.store is None or self.job is not None:
+                return
+            label = self.store.settings["grain_label"].strip().lower()
+            cuts = [(c, [i + 1 for i, lb in enumerate(c.get("labels") or []) if lb.startswith(label)]) for c in self.cuts]
+            cuts = [(c, idx) for c, idx in cuts if idx]
+            if not cuts:
+                self._toast(f"라벨이 {self.store.settings['grain_label']} (으)로 시작하는 노드가 있는 컷이 없습니다", "warn")
+                return
+            levels = max(len(idx) for _, idx in cuts)
+            self.job = {"kind": "grain", "total": len(cuts) + 3 * levels, "done": 0, "active": [], "cancel": False,
+                        "groups": [], "started": time.time()}
+        self._bump(save=False)
+        wait = 0.0 if self.conn.get("demo") else 0.5
+        tmp = self.cache / "finish"
+        tmp.mkdir(parents=True, exist_ok=True)
+
+        def set_level(c, idx, k) -> None:
+            for n, i in enumerate(idx, 1):
+                self.session.set_node_enabled(c["id"], i, n == k)
+
+        def measure(c) -> float | None:
+            out = []
+            for tag, off in (("n0", 0), ("n1", 1)):
+                if not self.session.goto_frame(c["id"], off):
+                    return None
+                time.sleep(wait)
+                p = tmp / f"{tag}.tif"
+                p.unlink(missing_ok=True)
+                if not self.session.export_still(p):
+                    p = tmp / f"{tag}.png"
+                    p.unlink(missing_ok=True)
+                    self.session.export_still(p)
+                out.append(p)
+            return fin.noise(*out)
+
+        def step():
+            self.job["done"] += 1
+            self._bump(save=False)
+
+        def run():
+            rows = []
+            try:
+                self.session.open_color_page()
+                # 1) 그레인을 모두 끄고 컷마다 원래 노이즈를 잰다
+                for c, idx in cuts:
+                    if self.job["cancel"]:
+                        return
+                    set_level(c, idx, 0)
+                    nz = measure(c)
+                    if nz is None and not rows and c is cuts[0][0]:
+                        raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지 확인하세요")
+                    if nz is not None:
+                        rows.append(dict(key=c["key"], id=c["id"], index=c["index"], noise=nz, nodes=idx))
+                    step()
+                if len(rows) < 2:
+                    raise RuntimeError("노이즈를 잴 수 있는 컷이 부족합니다")
+                # 2) 그레인 단계마다 세기를 잰다: 가장 깨끗한 컷 세 개에서 켜 보고, 늘어난 만큼을 그 단계의 세기로 본다
+                by = {c["id"]: c for c, _ in cuts}
+                calib = sorted((r for r in rows if len(r["nodes"]) == levels), key=lambda r: r["noise"])[:3]
+                grains: list[float] = []
+                for k in range(1, levels + 1):
+                    got = []
+                    for r in calib:
+                        set_level(by[r["id"]], r["nodes"], k)
+                        t = measure(by[r["id"]])
+                        if t is not None and t > r["noise"]:
+                            got.append(float(np.sqrt(t * t - r["noise"] ** 2)))
+                        step()
+                    grains.append(float(np.median(got)) if got else 0.0)
+                    for r in calib:
+                        set_level(by[r["id"]], r["nodes"], 0)
+                if not any(grains):
+                    raise RuntimeError("그레인 노드를 켜도 화면이 변하지 않습니다 (Resolve 19 이상이 필요합니다)")
+                # 3) 목표: 원래 노이즈가 많은 편인 컷에 가장 약한 그레인을 얹은 정도
+                light = min(g for g in grains if g > 0)
+                target = float(np.sqrt(np.quantile([r["noise"] for r in rows], target_q) ** 2 + light ** 2))
+                for r in rows:
+                    k = fin.choose_grain(r["noise"], grains[:len(r["nodes"])], target)
+                    set_level(by[r["id"]], r["nodes"], k)
+                    r["level"] = k
+                    r["total"] = float(np.sqrt(r["noise"] ** 2 + (grains[k - 1] ** 2 if k else 0.0)))
+                    with self.lock:
+                        self.store.cuts[r["key"]]["grain"] = k
+                self.last_grain = dict(target=target, grains=grains, rows=rows)
+                used = sorted({r["level"] for r in rows})
+                self._toast(f"그레인: {len(rows)}컷에 단계 {', '.join(str(u) if u else '없음' for u in used)} 을(를) 나눠 켰습니다", "ok")
+            except Exception as e:  # noqa: BLE001
+                self._toast(f"그레인을 맞추지 못했습니다: {e}", "error")
             finally:
                 with self.lock:
                     self.job = None
@@ -1378,7 +1561,7 @@ class Engine:
                               "exp_coarse": config.EXP_STEP_COARSE, "wb": config.WB_STEP, "sat": config.SAT_STEP},
                     "densities": list(lut.DENSITIES), "lut_error": self.lut_error,
                     "suggestions": self._suggestions() if self.store is not None else [],
-                    "finish": self.last_finish}
+                    "finish": self.last_finish, "grain": self.last_grain}
             if self.job is not None:
                 j = self.job
                 base["job"] = {"kind": j["kind"], "total": j["total"], "done": j["done"],

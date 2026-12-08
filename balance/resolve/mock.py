@@ -5,6 +5,8 @@ SetCDL 로 받은 값은 calls 에 쌓아 두어 테스트에서 확인할 수 �
 """
 from __future__ import annotations
 
+import os
+
 from ..color import spaces
 from ..media.demo_shots import DEMO, EDIT_ORDER
 from ..media.synthetic import Shot
@@ -20,6 +22,25 @@ _RESOLVE_NAMES = {
 
 def shot_for(path: str) -> Shot | None:
     return _SHOTS.get(path[len(SCHEME):]) if path.startswith(SCHEME) else None
+
+
+_CUBES: dict = {}
+
+
+def _apply_cube(path: str, code):
+    """.cube 파일을 읽어 삼선형 보간으로 적용한다 (테스트용)."""
+    import numpy as np
+    from ..color.lut import apply_table
+    if path not in _CUBES:
+        rows, size = [], 0
+        with open(path, encoding="ascii") as f:
+            for line in f:
+                if line.startswith("LUT_3D_SIZE"):
+                    size = int(line.split()[1])
+                elif line[:1].isdigit() or line[:1] == "-":
+                    rows.append([float(v) for v in line.split()])
+        _CUBES[path] = np.asarray(rows, np.float32).reshape(size, size, size, 3)
+    return apply_table(_CUBES[path], code)
 
 
 class MockGraph:
@@ -171,10 +192,13 @@ class MockTimeline:
 
     def SetCurrentTimecode(self, tc):
         self.playhead = tc
-        from .api import frames_to_tc
+        try:
+            hh, mm, ss, ff = (int(v) for v in tc.replace(";", ":").split(":"))
+        except ValueError:
+            return False
+        self.frame = ((hh * 60 + mm) * 60 + ss) * int(round(self.fps)) + ff
         for it in self.items:
-            mid = it.GetStart() + it.GetDuration() // 2
-            if tc in (frames_to_tc(mid, self.fps), frames_to_tc(it.GetStart(), self.fps)):
+            if it.GetStart() <= self.frame < it.GetStart() + it.GetDuration():
                 self.current_item = it
         return True
 
@@ -208,26 +232,38 @@ class MockProject:
     node_linear, lum_mix, node_dead = True, 0.0, False
 
     def ExportCurrentFrameAsStill(self, path):
+        """재생헤드 프레임을 그려 내보낸다. 노드 순서: EXPOSURE(리니어 게인) → 룩 → TRIM(CDL, LUT) → 출력 변환 → 그레인.
+        finish_look 이 켜져 있으면 컷마다 블랙 · 화이트 · 블랙의 색 · 채도 · 하이라이트 · 노이즈가 조금씩 다르다."""
         import cv2
         import numpy as np
         item = getattr(self.timeline, "current_item", None)
-        labels = [lb.lower() for lb in getattr(getattr(item, "graph", None), "labels", [])]
+        frame = int(getattr(self.timeline, "frame", 0))
+        graph = getattr(item, "graph", None)
+        labels = [lb.lower() for lb in getattr(graph, "labels", [])]
         cdls = getattr(item, "cdls", None) or {}
 
         def node(name):
             return cdls.get(labels.index(name) + 1, {}) if name in labels else {}
 
+        def vec(cdl, key, default):
+            return np.array([float(v) for v in cdl.get(key, default).split()])
+
         cdl = node("exposure") if labels else (getattr(item, "cdl", None) or {})
         trim = node("trim")
-        t_slope = float(trim.get("Slope", "1 1 1").split()[0])
-        t_off = float(trim.get("Offset", "0 0 0").split()[0])
-        # 컷마다 조금씩 다른 블랙 · 화이트 (그레이딩 뒤에 남는 차이를 흉내 낸다)
+        look = bool(getattr(self, "finish_look", False))
         seed = sum(ord(ch) for ch in str(getattr(item, "uid", "")))
-        lift, crush = (seed % 5) * 0.004, 1.0 + (seed % 3 - 1) * 0.02
-        slope = np.array([float(v) for v in cdl.get("Slope", "1 1 1").split()])
+        slope = vec(cdl, "Slope", "1 1 1")
         if self.node_dead:
             slope = np.ones(3)
-        x = np.linspace(0.0, 1.0, 320)[None, :, None] ** 2.2 * 0.9 * np.ones((180, 1, 3)) * np.array([1.0, 0.8, 0.7])
+        peak = (0.5, 0.5, 0.75, 1.5)[seed % 4] if look else 1.0           # 하이라이트가 유난히 센 컷
+        x = np.linspace(0.0, 1.0, 320)[None, :, None] ** 2.2 * 0.9 * peak * np.ones((180, 1, 3)) * np.array([1.0, 0.8, 0.7])
+        if look:
+            # 아래쪽 띠: 채도가 높은 색 네 가지. 컷마다 세기가 다르다 (LED · 의상)
+            satk = (0.5, 0.8, 1.0, 1.6, 2.4)[seed % 5]
+            base = np.array([[0.30, 0.05, 0.05], [0.05, 0.08, 0.40], [0.30, 0.04, 0.30], [0.05, 0.30, 0.08]])
+            for n, col in enumerate(base):
+                g = col.mean()
+                x[130:, n * 80:(n + 1) * 80] = np.maximum(g + (col - g) * satk, 0.002)
         log = lambda v: np.clip(0.0754 * np.log2(v + 0.0075) + 0.5327, 0, 1)        # noqa: E731
         if self.node_linear:
             y = x * slope
@@ -238,12 +274,28 @@ class MockProject:
             code = log(y)
         else:
             code = np.clip(log(x) * slope, 0, 1)
-        if getattr(self, "finish_look", False):
-            code = code * crush + lift
-        code = np.clip(code * t_slope + t_off, 0, 1)             # TRIM 노드 (타임라인 로그에서 동작)
+        if look:
+            lift, crush = (seed % 5) * 0.004, 1.0 + (seed % 3 - 1) * 0.02
+            cast = np.array([[0, 0, 0], [0.004, 0, 0], [0, 0, 0.005], [-0.002, 0.003, 0]], float)[(seed // 2) % 4]
+            code = code * crush + lift + cast
+        code = np.clip(code * vec(trim, "Slope", "1 1 1") + vec(trim, "Offset", "0 0 0"), 0, 1)      # TRIM 의 CDL (타임라인 로그)
+        lut_path = graph.luts.get(labels.index("trim") + 1, "") if "trim" in labels else ""
+        if lut_path and self.lut_root is not None:
+            code = _apply_cube(os.path.join(str(self.lut_root), lut_path), code)                    # TRIM 의 LUT
         lin = 2.0 ** ((code - 0.5327) / 0.0754) - 0.0075
         img = np.clip(np.maximum(lin, 0) / (np.maximum(lin, 0) + 0.6) * 1.6, 0, 1) ** (1 / 2.4)
-        return bool(cv2.imwrite(str(path), (img[:, :, ::-1] * 255).astype(np.uint8)))
+        if look:
+            # 원본 노이즈 + 켜져 있는 그레인 노드 (라벨이 grain 으로 시작. 뒤에 있는 노드일수록 세다)
+            enabled = getattr(graph, "enabled", None) or {}
+            grains = [i + 1 for i, lb in enumerate(labels) if lb.startswith("grain")]
+            var = (0.002 + (seed % 4) * 0.002) ** 2
+            for k, idx in enumerate(grains):
+                if enabled.get(idx, True):
+                    var += (0.004 * (k + 1)) ** 2
+            rng = np.random.default_rng(seed * 100003 + frame)
+            img = img + rng.normal(0.0, np.sqrt(var), img.shape[:2])[..., None]
+        out = (np.clip(img, 0, 1)[:, :, ::-1] * 65535 + 0.5).astype(np.uint16)
+        return bool(cv2.imencode(os.path.splitext(str(path))[1] or ".png", out)[1].tofile(str(path)) is None)
 
     def GetTimelineByIndex(self, i):
         return self.timelines[i - 1] if 1 <= i <= len(self.timelines) else None

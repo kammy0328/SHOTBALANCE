@@ -48,3 +48,19 @@ def ensure(root: Path, sat: float, density: float) -> tuple[str, bool]:
     tmp.write_text(text, encoding="ascii")
     os.replace(tmp, path)
     return rel, True
+
+
+def ensure_finish(root: Path, knee_i: int, ceil_i: int) -> str:
+    """마지막 다듬기 LUT (채도 상한 · 하이라이트 롤오프) 를 만들고 SetLUT 에 넘길 상대 경로를 돌려준다. 둘 다 0 이면 빈 문자열."""
+    from ..color import finlut
+    if not knee_i and not ceil_i:
+        return ""
+    fname = finlut.name(knee_i, ceil_i)
+    path = root / SUBDIR / fname
+    if not (path.is_file() and path.stat().st_size > 1000):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = lut.cube_text(finlut.build(knee_i, ceil_i), f"ShotBalance finish sat-knee {knee_i} highlight {ceil_i}")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text, encoding="ascii")
+        os.replace(tmp, path)
+    return f"{SUBDIR}/{fname}"
