@@ -582,6 +582,8 @@ def test_finish_pass_on_graded_stills(eng):
             eng.store.cuts[c["key"]]["trim"] = {"slope": 1.02, "offset": [0.01, 0.0, -0.01], "knee": 0, "ceil": 0}
         eng.finish("run")
         wait(lambda: eng.job is None and eng.last_finish is not None, 300)
+        if eng.last_finish.get("enc") == "i":
+            assert (eng.store.data.get("trim_enc") or {}).get("enc") == "i"     # 알아낸 TRIM 위치를 기억한다
         assert eng.session.resolve.page == "color"            # 스틸은 컬러 페이지에서만 나온다
         f = eng.last_finish
         tg, rows = f["targets"], f["rows"]
@@ -650,6 +652,7 @@ def test_finish_when_trim_sits_after_the_output_transform(eng):
     from balance.resolve.mock import MockProject
     MockProject.finish_look = True
     MockProject.render_shots = True      # 스틸에 실제 컷의 프레임: 원본과 견줘 대비를 잰다
+    eng.store.data.pop("trim_enc", None)    # 같은 라벨이지만 이번에는 TRIM 이 출력 변환 뒤 (가짜 Resolve 의 설정만 바뀜)
     MockProject.trim_display = True
     try:
         eng.finish("run", parts=["levels", "tint", "contrast"])
@@ -889,6 +892,7 @@ def test_shadow_detail_in_adj_before_the_look(eng):
         print("SHADOW", len(rows), len(fixed), [(r["index"], r.get("why"), r.get("detail_x") and round(r["detail_x"], 2),
               r.get("crushed_before") and round(r["crushed_before"], 3), r.get("crushed_after") and round(r["crushed_after"], 3)) for r in rows])
         assert len(fixed) >= 5
+        assert any(r.get("predicted") for r in fixed)                    # 같은 그룹은 처음 컷의 곡선을 함께 쓴다 (스틸 1장)
         for r in fixed:
             assert r["crushed_after"] < r["crushed_before"] or r["crushed_before"] < 0.01, r
             assert abs(r["above_shift"]) < 0.006 and abs(r["black_after"] - r["black_before"]) < 0.01, r
@@ -1172,3 +1176,72 @@ def test_film_fade_same_lut_for_the_group(eng):
     eng.set_fade(keys, "off")
     assert all(eng.store.cuts[k].get("trim") is None for k in keys)
     wait(lambda: all(tl(i) == "" for i in ids), 20)
+
+
+def test_resolve_diagnose(eng):
+    """연동 점검: 스틸 · LUT 읽기/쓰기 · 노드 켜고 끄기(화면으로 확인) · LOOK 을 끈 화면이 로그인지. 끝나면 노드는 원래대로."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    MockProject.render_shots = True
+    MockProject.ofx_look = True
+    try:
+        eng.last_diag = None
+        eng.diagnose()
+        wait(lambda: eng.job is None and eng.last_diag is not None, 120)
+        rows = {r["id"]: r for r in eng.last_diag["rows"]}
+        print("DIAG", [(r["id"], r["status"], r["detail"][:60]) for r in eng.last_diag["rows"]])
+        for k in ("still", "read_lut", "write_lut", "node_enable", "look_raw"):
+            assert rows[k]["status"] == "ok", rows[k]
+        caps = eng.state()["caps"]
+        assert caps["node_enable"] is True and caps["still"] is True and caps["estimate"]["finish"] >= 0
+        items = eng.session._items
+        en = lambda i, lb: (getattr(i.graph, "enabled", None) or {}).get(i.graph.labels.index(lb) + 1, True)   # noqa: E731
+        assert all(en(i, "LOOK") and en(i, "TRIM") for i in items.values() if "LOOK" in i.graph.labels and "TRIM" in i.graph.labels)
+    finally:
+        MockProject.finish_look = False
+        MockProject.render_shots = False
+        MockProject.ofx_look = False
+
+
+def test_repeated_source_range_shares_values_until_split(eng):
+    """같은 소스 구간을 두 번 쓴 컷: 기본은 값을 함께 쓰고, '이 컷만 따로 보정' 하면 지금 값에서 따로. 되돌리면 다시 함께."""
+    a, b = eng.cuts[1], eng.cuts[4]
+    b0 = (b["key"], b.get("base_key"))
+    try:
+        b["key"] = b["base_key"] = a["key"]
+        eng._set_cuts(eng.cuts)
+        s = {c["id"]: c for c in eng.state()["cuts"]}
+        assert s[a["id"]]["shared"] == 2 and s[b["id"]]["shared"] == 2
+        eng.intent("cut", [a["key"]], exp=0.33)
+        assert eng.total(a["key"])["exp"] == eng.total(b["key"])["exp"]          # 함께 바뀐다
+        eng.split_cuts([b["id"]], True)
+        nb = next(c for c in eng.cuts if c["id"] == b["id"])
+        assert nb["key"] != a["key"] and "#" in nb["key"]
+        assert eng.store.cuts[nb["key"]]["intent"]["exp"] == 0.33              # 지금 값에서 시작
+        assert eng._analysis(nb["key"]) is eng._analysis(a["key"])             # 분석은 같은 구간 것을 쓴다
+        eng.intent("cut", [nb["key"]], exp=-1.0)
+        assert eng.store.cuts[a["key"]]["intent"]["exp"] == 0.33               # 따로
+        eng.undo(); eng.undo()
+        assert next(c for c in eng.cuts if c["id"] == b["id"])["key"] == a["key"]
+    finally:
+        eng.store.data["split"] = []
+        b["key"], b["base_key"] = b0[0], b0[0]
+        eng._set_cuts(eng.cuts)
+        eng.intent("cut", [a["key"]], reset=True)
+
+
+def test_undo_merges_repeated_presses(eng):
+    """같은 버튼을 연달아 누른 것(누르고 있기)은 되돌리기 한 번에 전부 되돌아간다."""
+    k = eng.cuts[2]["key"]
+    eng.intent("cut", [k], reset=True)
+    n0 = len(eng.undo_stack)
+    for _ in range(5):
+        eng.intent("cut", [k], exp=0.1)
+    assert len(eng.undo_stack) == n0 + 1
+    assert abs(eng.store.cuts[k]["intent"]["exp"] - 0.5) < 1e-6
+    eng.undo()
+    assert eng.store.cuts[k]["intent"]["exp"] == 0
+    eng.intent("cut", [k], sat=0.07)                 # 다른 조작은 새 단계
+    eng.intent("cut", [k], exp=0.1)
+    assert len(eng.undo_stack) == n0 + 2
+    eng.intent("cut", [k], reset=True)

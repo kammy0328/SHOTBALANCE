@@ -12,6 +12,7 @@ const flash = (el, cls, ms = 700) => { el.classList.remove(cls); void el.offsetW
 const ui = {
   st: null, sel: new Set(), faceSel: new Set(), anchor: null,
   rAsked: new Set(), rSig: null, rTimer: 0,
+  tab: (() => { try { return localStorage.getItem("sb.tab") || "exp"; } catch { return "exp"; } })(),
   src: (() => { try { return localStorage.getItem("sb.src") === "resolve" ? "resolve" : "sb"; } catch { return "sb"; } })(), filter: "all", scope: "cut", compare: false, size: "m",
   view: "cut", sort: "time", edge: null, pairs: new Map(), pairList: [],
   cards: new Map(), chips: new Map(), byId: new Map(), groups: new Map(),
@@ -134,7 +135,7 @@ function renderBar() {
     const pool = st.cuts.filter((x) => x[has] && (!keys.length || keys.includes(x.key)));
     const n = pool.filter((x) => x[on]).length;
     b.hidden = !st.cuts.some((x) => x[has]);
-    b.disabled = !c.project || !pool.length;
+    b.disabled = !c.project || !pool.length || capOff("node_enable");
     b.classList.toggle("is-on", pool.length > 0 && n === pool.length);
     b.classList.toggle("is-mixed", n > 0 && n < pool.length);
     b.title = `${b.dataset.which === "nr" ? "NR" : "Grain"}: ${keys.length ? `고른 ${pool.length}컷` : `전체 ${pool.length}컷`} 중 ${n}컷 켜짐. 누르면 ${n ? "끕니다" : "켭니다"}`;
@@ -143,7 +144,8 @@ function renderBar() {
   $("#qc-count").hidden = !qn;
   $("#qc-count").textContent = qn;
   $("#btn-qc").classList.toggle("has-issues", qn > 0);
-  $("#btn-qc").disabled = !c.project || !!st.job;
+  $("#btn-qc").disabled = !c.project || !!st.job || capOff("still");
+  if (capOff("still")) $("#btn-qc").title = CAP_WHY.still;
   $$("#seg-src button").forEach((b) => b.classList.toggle("is-on", b.dataset.v === ui.src));
   // Resolve 화면 보기: Resolve 에 이미 쓴 값이 받아 둔 그림과 다르면 (적용 · 마지막 다듬기 뒤) 그 컷만 다시 받는다
   if (ui.src === "resolve" && c.project) {
@@ -180,6 +182,7 @@ function renderBar() {
       : job.kind === "finish" ? `스틸 재는 중 ${job.done}/${job.total}`
       : job.kind === "qc" ? `검수 중 ${job.done}/${job.total}`
       : job.kind === "thumbs" ? `Resolve 화면 받는 중 ${job.done}/${job.total}`
+      : job.kind === "diag" ? `연동 점검 중 ${job.done}/${job.total}`
       : job.kind === "shadow" ? `암부 곡선 재는 중 ${job.done}/${job.total}`
       : job.kind === "nr" ? `NR 판단용 노이즈 재는 중 ${job.done}/${job.total}`
       : job.kind === "grain" ? `노이즈 재는 중 ${job.done}/${job.total}`
@@ -271,6 +274,9 @@ function renderEmpty() {
     }
     if (st.lut_error) {
       rows.push(`${icon("i-warn")}<span>Resolve 의 <b>LUT 폴더</b>에 쓸 수 없어 채도 값을 적용하지 못했습니다. 폴더 쓰기 권한을 확인해 주세요.</span>`);
+    }
+    if (st.conn.project && !st.conn.demo && !(st.caps && st.caps.at) && !st.job) {
+      rows.push(`${icon("i-zap")}<span>이 Resolve${st.conn.resolve_version ? ` (${F.esc(st.conn.resolve_version)})` : ""} 에서 아직 <b>연동 점검</b>을 하지 않았습니다. 노드 켜기 · 스틸 · LUT 읽기가 되는지 한 번 확인하세요</span><button data-do="diag">점검하기</button>`);
     }
     const nerr = (st.node_check && st.node_check.issues || []).filter((i) => i.level !== "info");
     if (nerr.length) {
@@ -375,7 +381,8 @@ function renderGrid() {
     card.el.classList.toggle("is-rthumb", !!useR);
     if (ui.compare) thumbs.setGain(c.id, [1, 1, 1], [0, 0, 0], card.ready);
     else thumbs.setGain(c.id, c.total.slope, c.total.offset, card.ready);
-    thumbs.setLook(c.id, ui.compare ? 1 : c.total.sat, st.settings.density);
+    thumbs.setLook(c.id, ui.compare ? 1 : c.total.sat, st.settings.density, ui.compare ? 1 : (c.total.con || 1));
+    thumbs.setPost(c.id, ui.compare || useR ? null : c.post);
 
     // 표식
     const tags = [];
@@ -385,6 +392,8 @@ function renderGrid() {
     }
     if (c.sync === "drift") tags.push(["i-unlink", "t-warn", `Resolve 의 ${(c.drift || []).join(" · ")} 노드가 ShotBalance 와 다릅니다. 우클릭 → 이 컷 동기화`]);
     else if (c.sync === "pending" && !ui.st.settings.auto_apply) tags.push(["i-unlink", "", "아직 Resolve 에 쓰지 않은 값"]);
+    if (c.shared > 1) tags.push(["i-layers", "", `같은 소스 구간을 ${c.shared}컷이 함께 씁니다: 값도 함께 바뀝니다. 우클릭 → 이 컷만 따로 보정`]);
+    if (c.split) tags.push(["i-unlink", "", "같은 소스 구간이지만 이 컷만 따로 보정합니다. 우클릭 → 다시 함께 보정"]);
     if (c.locked) tags.push(["i-lock", "", "잠금"]);
     if (c.kind && F.KIND_ICON[c.kind]) tags.push([F.KIND_ICON[c.kind], "", F.KIND_LABEL[c.kind]]);
     if (c.fade && (c.fade.in || c.fade.out)) tags.push(["i-ramp", "", c.fade.in && c.fade.out ? "페이드 인 · 아웃" : c.fade.in ? "페이드 인" : "페이드 아웃"]);
@@ -483,7 +492,8 @@ function renderPairs() {
       thumbs.setSource(pr.key + ":" + side, url || c.thumb);
       if (ui.compare) thumbs.setGain(pr.key + ":" + side, [1, 1, 1], [0, 0, 0], p.ready[k]);
       else thumbs.setGain(pr.key + ":" + side, c.total.slope, c.total.offset, p.ready[k]);
-      thumbs.setLook(pr.key + ":" + side, ui.compare ? 1 : c.total.sat, ui.st.settings.density);
+      thumbs.setLook(pr.key + ":" + side, ui.compare ? 1 : c.total.sat, ui.st.settings.density, ui.compare ? 1 : (c.total.con || 1));
+      thumbs.setPost(pr.key + ":" + side, ui.compare ? null : c.post);
       f.classList.toggle("is-approx", !url);
       f.classList.toggle("is-selected", ui.sel.has(c.id));
       f.title = `${F.pad2(c.index)}  ${c.name}` + (url ? (side === "a" ? "  (끝 프레임)" : "  (첫 프레임)") : "  (분석 전이라 컷 가운데 프레임)");
@@ -985,7 +995,7 @@ function shadowPop() {
     <td>${r.status === "fixed" ? (r.above_shift * 100).toFixed(1) : "–"}</td>
     <td>${r.status === "fixed" ? "펼침 ×" + r.k.toFixed(1) : (SH_WHY[r.why] || "")}</td></tr>`).join("") : "";
   const p = h("div", "pop is-wide is-sug is-fin", `<h3>암부 디테일 (ADJ)</h3>
-    <p class="pop-text">필름 에뮬레이션 OFX 처럼 블랙 근처를 눌러 뭉개는 룩 앞에서, 뭉치는 구간만 미리 펼칩니다. 컷마다 같은 프레임을 <b>${F.esc(s.look_label)}</b> 을 끈 채로 한 장, 켠 채로 한 장 뽑아 룩의 곡선을 재고, 블랙 포인트와 아래에서 고른 밝기 위(미드톤 · 하이라이트 · 대비)는 그대로 둔 채 그 사이만 펼치는 LUT 를 <b>${F.esc(s.adj_label)}</b> 노드에 겁니다. 건 뒤에 한 장 더 뽑아 확인합니다. 컷당 스틸 3장.</p>
+    <p class="pop-text">필름 에뮬레이션 OFX 처럼 블랙 근처를 눌러 뭉개는 룩 앞에서, 뭉치는 구간만 미리 펼칩니다. 컷마다 같은 프레임을 <b>${F.esc(s.look_label)}</b> 을 끈 채로 한 장, 켠 채로 한 장 뽑아 룩의 곡선을 재고 (같은 그룹은 처음 컷의 곡선을 함께 써서 나머지 컷은 한 장만), 블랙 포인트와 아래에서 고른 밝기 위(미드톤 · 하이라이트 · 대비)는 그대로 둔 채 그 사이만 펼치는 LUT 를 <b>${F.esc(s.adj_label)}</b> 노드에 겁니다. 건 뒤에 한 장 더 뽑아 확인합니다. 컷당 스틸 3장.</p>
     <div class="pop-row"><span>노드<small>순서: NR → IDT → EXPOSURE → MATCH → <b>${F.esc(s.adj_label)}</b> → <b>${F.esc(s.look_label)}</b> → (TRIM) → Grain. ${n}컷에 ${F.esc(s.adj_label)} 있음${wrote ? `, ${wrote}컷에 걸려 있음` : ""}</small></span>
       <span class="pair"><input type="text" data-set="adj_label" value="${F.esc(s.adj_label)}" maxlength="40" spellcheck="false" style="width:64px"><input type="text" data-set="look_label" value="${F.esc(s.look_label)}" maxlength="40" spellcheck="false" style="width:64px"></span></div>
     <div class="pop-row"><span>세기<small>세게 할수록 뭉친 곳의 결이 살아나지만 노이즈도 함께 보입니다. NR 을 먼저 정하세요</small></span>
@@ -1200,15 +1210,39 @@ function renderFade() {
   $("#fd-val").textContent = { print: "프린트", matte: "매트", vintage: "빈티지" }[name] || name;
   $("#fd-fl").textContent = `+${(f.fl * 0.5).toFixed(1)}%`;
   $("#fd-fc").textContent = `${(100 - f.fc * 0.5).toFixed(1)}%`;
-  $("#fd-fs").textContent = `−${f.fs * 5}%`;
+  $("#fd-fs").textContent = f.fs ? `−${f.fs * 5}%` : "0%";
   $("#fd-ft").textContent = ["쿨 2", "쿨 1", "중성", "웜 1", "웜 2"][f.ft + 2];
   $$("#m-fade button").forEach((b) => { b.disabled = !keys.length || !!st.job; });
   $("#fd-note").textContent = !keys.length ? `고른 컷에 ${st.settings.trim_label} 노드가 없습니다`
     : `LOOK 뒤 ${st.settings.trim_label} 노드에 같은 곡선으로 겁니다 (스틸을 재지 않음). 미드톤은 그대로. ${m === "group" ? "그룹의 모든 컷에" : "고른 컷에"}`;
 }
+/* 오른쪽 패널 탭: 노출 · WB / 대비 · 채도 / 마감 / 정보. 값이 들어 있는 탭에는 점을 찍는다 */
+function renderTabs() {
+  const body = $("#meter-body");
+  if (!body) return;
+  body.dataset.tab = ui.tab;
+  const st = ui.st, m = mode();
+  const cuts = m === "group" ? st.cuts.filter((c) => activeGroup() && c.group === activeGroup().id) : selCuts();
+  const g = m === "group" ? activeGroup() : null;
+  const gi = (g && g.intent) || {};
+  const on = {
+    exp: cuts.some((c) => Math.abs((c.intent || {}).exp || 0) > 1e-4 || Math.abs((c.intent || {}).temp || 0) > 1e-4 || Math.abs((c.intent || {}).tint || 0) > 1e-4)
+      || Math.abs(gi.exp || 0) > 1e-4 || Math.abs(gi.temp || 0) > 1e-4 || Math.abs(gi.tint || 0) > 1e-4,
+    tone: cuts.some((c) => Math.abs((c.total.con || 1) - 1) > 0.004 || Math.abs((c.intent || {}).sat || 0) > 1e-4) || Math.abs(gi.con || 0) > 1e-4 || Math.abs(gi.sat || 0) > 1e-4,
+    fin: cuts.some((c) => c.trim || c.adj || c.fade),
+    info: false,
+  };
+  $$("#m-tabs button").forEach((b) => {
+    b.classList.toggle("is-on", b.dataset.tab === ui.tab);
+    b.setAttribute("aria-selected", String(b.dataset.tab === ui.tab));
+    b.classList.toggle("has-value", !!on[b.dataset.tab]);
+  });
+}
 function renderAdj() {
+  renderTabs();
   renderTb();
   renderFade();
+  queueMicrotask(() => { const e = $("#m-fin-empty"); if (e) e.hidden = !($("#m-tb").hidden && $("#m-fade").hidden && $("#m-adj").hidden); });
   const st = ui.st, sec = $("#m-adj");
   if (!sec) return;
   const any = st.cuts.some((c) => c.has_adj), m = mode();
@@ -1219,8 +1253,11 @@ function renderAdj() {
   const lv = { low: "약하게", mid: "보통", high: "세게" };
   const ss = new Set(on.map((c) => c.adj.strength));
   $("#adj-val").textContent = !on.length ? "없음" : on.length < cuts.length ? `${on.length}/${cuts.length}컷` : ss.size === 1 ? lv[[...ss][0]] || "" : "여러 값";
-  $$("#m-adj [data-adj]").forEach((b) => { b.disabled = !keys.length || !!st.job || (b.dataset.adj === "reset" && !on.length); });
-  $("#adj-note").textContent = !keys.length ? `고른 컷에 ${st.settings.adj_label} 노드가 없습니다` : `${st.settings.look_label} 앞 ${st.settings.adj_label} 노드에 겁니다. 컷당 스틸 3장`;
+  const capBad = capOff("still") || capOff("node_enable");
+  $$("#m-adj [data-adj]").forEach((b) => { b.disabled = !keys.length || !!st.job || (b.dataset.adj === "reset" ? !on.length : capBad); });
+  if (capBad) { $("#adj-note").textContent = capOff("still") ? CAP_WHY.still : CAP_WHY.node_enable; return; }
+  if (st.caps && st.caps.look_raw === false) { $("#adj-note").textContent = "연동 점검: LOOK 을 끈 화면이 로그로 보이지 않습니다. 결과가 맞지 않을 수 있습니다"; return; }
+  $("#adj-note").textContent = !keys.length ? `고른 컷에 ${st.settings.adj_label} 노드가 없습니다` : `${st.settings.look_label} 앞 ${st.settings.adj_label} 노드에 겁니다. 스틸: 그룹마다 처음 컷 3장, 나머지 컷 1장`;
 }
 
 function intent(delta) {
@@ -1375,6 +1412,7 @@ function settingsPop() {
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
     <button class="pop-item" data-do="finish" title="그레이딩을 끝낸 뒤, 컷마다 조금씩 다른 블랙 · 화이트 레벨을 TRIM 노드로 맞춥니다">${icon("i-ring")}마지막 다듬기 (블랙 · 화이트)</button>
+    <button class="pop-item" data-do="diag">${icon("i-zap")}Resolve 연동 점검</button>
     <button class="pop-item" data-do="reset-all">${icon("i-undo")}타임라인 전체 초기화…</button>
     <button class="pop-item" data-do="node-guide">${icon("i-layers")}노드 구성 보기 · 점검</button>
     <button class="pop-item" data-do="shadow" title="필름 룩(LOOK) 이 뭉개는 블랙 근처를 ADJ 노드에서 미리 펼칩니다">${icon("i-wave")}암부 디테일 (ADJ)</button>
@@ -1468,6 +1506,8 @@ function cutMenu(x, y) {
     ["lock", cuts.every((c) => c.locked) ? "잠금 풀기" : "잠금", "L", !cuts.length],
     ["exclude", cuts.every((c) => c.excluded) ? "매칭에 다시 넣기" : "매칭에서 제외", "X", !cuts.length],
     null,
+    ...(cuts.some((c) => c.shared > 1) ? [["split-on", "이 컷만 따로 보정", "", false]] : []),
+    ...(cuts.some((c) => c.split) ? [["split-off", "같은 구간과 다시 함께 보정", "", false]] : []),
     ["sync", cuts.length > 1 ? `고른 ${cuts.length}컷 동기화` : (cuts[0] && cuts[0].sync !== "ok" ? "이 컷 동기화 (Resolve 와 다름)" : "이 컷 동기화"), "", !cuts.length],
     ["reset", cuts.length > 1 ? `고른 ${cuts.length}컷 초기화…` : "이 컷 초기화…", "", !cuts.length],
   ];
@@ -1488,9 +1528,35 @@ function cutMenu(x, y) {
     else if (d === "exclude") toggleFlag("excluded");
     else if (d === "reset") openPop($("#btn-settings"), resetPop(false), "reset");
     else if (d === "sync") act("resolve/sync", { keys: selKeys() });
+    else if (d === "split-on") act("split", { ids: cuts.filter((c) => c.shared > 1).map((c) => c.id), on: true });
+    else if (d === "split-off") act("split", { ids: cuts.filter((c) => c.split).map((c) => c.id), on: false });
   });
 }
 function closeMenu() { if (ui.menu) { ui.menu.remove(); ui.menu = null; } }
+
+/* Resolve 연동 점검 */
+const DIAG_ICON = { ok: "is-ok", warn: "is-info", fail: "is-err" };
+function diagPop() {
+  const st = ui.st, d = st.diag, caps = st.caps || {};
+  const rows = d ? d.rows.map((r) => `<div class="dg-item ${DIAG_ICON[r.status]}"><span class="qc-dot"></span>
+      <div><b>${F.esc(r.name)}</b> <em>${{ ok: "됨", warn: "확인 못 함", fail: "안 됨" }[r.status]}</em><p>${F.esc(r.detail)}</p><small>쓰는 곳: ${F.esc(r.affects)}</small></div></div>`).join("") : "";
+  const est = caps.estimate;
+  const p = h("div", "pop is-wide is-sug is-fin", `<h3>Resolve 연동 점검</h3>
+    <p class="pop-text">지금 Resolve${st.conn.resolve_version ? ` ${F.esc(st.conn.resolve_version)}` : ""} 에서 ShotBalance 가 쓰는 기능이 실제로 되는지 한 컷으로 시험합니다. 값은 바꾸지 않습니다 (노드를 잠깐 껐다 켭니다). 고른 컷이 있으면 그 컷으로, 없으면 노드가 가장 많이 갖춰진 컷으로. 안 되는 기능은 버튼을 막아 둡니다. Resolve 버전이 바뀌면 다시 하세요.</p>
+    <div class="people-actions" style="padding:4px 12px 10px"><button class="btn is-solid" id="dg-run"${st.conn.project && !st.job ? "" : " disabled"}>점검하기</button></div>
+    ${d ? `<div class="pop-sep"></div><div class="pop-row"><span>${F.pad2(d.cut)}번 컷으로 점검${est ? `<small>스틸 한 장 ${caps.still_secs}초 → 컷당 대략: 검수 ${est.qc}초 · 암부 디테일 ${est.shadow}초 · 마지막 다듬기 ${est.finish}초</small>` : ""}</span></div>
+      <div class="qc-list">${rows}</div>` : ""}`);
+  p.addEventListener("click", (e) => {
+    if (!e.target.closest("#dg-run")) return;
+    const k = selKeys();
+    closePop(); act("resolve/diagnose", { key: k.length ? k[0] : null });
+    toast("Resolve 연동을 점검합니다. 끝날 때까지 Resolve 를 건드리지 마세요");
+  });
+  return p;
+}
+/* 점검에서 안 된다고 나온 기능은 막는다. undefined/null = 아직 모름 → 막지 않는다 */
+function capOff(name) { const c = ui.st && ui.st.caps; return !!c && c[name] === false; }
+const CAP_WHY = { still: "Resolve 가 스틸을 내보내지 않습니다 (연동 점검 결과)", node_enable: "이 Resolve 에서는 노드를 켜고 끌 수 없습니다 (Resolve 19 이상, 연동 점검 결과)" };
 
 /* 초기화: 고른 컷 또는 타임라인 전체 */
 function resetPop(whole) {
@@ -1688,6 +1754,7 @@ function wire() {
     else if (d === "nodes") { openPop($("#btn-settings"), nodesPop(), "nodes"); }
     else if (d === "shadow") { openPop($("#btn-settings"), shadowPop(), "shadow"); }
     else if (d === "reset-all") { openPop($("#btn-settings"), resetPop(true), "reset"); }
+    else if (d === "diag") { openPop($("#btn-settings"), diagPop(), "diag"); }
     else if (d === "rewrite") { closePop(); act("apply", { force: true }); }
     else if (d === "check") { closePop(); const ks = selKeys(); if (ks.length === 1) act("check", { key: ks[0] }); else toast("점검할 컷을 하나만 고르세요"); }
     else if (d === "timelines") openPop($("#btn-settings"), timelinesPop(), "timelines");
@@ -1752,6 +1819,11 @@ function wire() {
     if (!pool.length) return toast(`${which === "nr" ? ui.st.settings.nr_label : ui.st.settings.grain_label} 노드가 있는 컷이 없습니다`);
     const anyOn = pool.some((c) => (which === "nr" ? c.nr_on : c.grain_on));
     act("nodes", { which, on: !anyOn, keys: keys.length ? keys : null });
+  }));
+  $$("#m-tabs button").forEach((b) => b.addEventListener("click", () => {
+    ui.tab = b.dataset.tab;
+    try { localStorage.setItem("sb.tab", ui.tab); } catch { /* 저장 못 해도 된다 */ }
+    renderTabs();
   }));
   // 필름 페이드: 프리셋 · 세부
   $$("#m-fade [data-fd]").forEach((b) => b.addEventListener("click", () => { const keys = tbKeys(); if (keys.length) act("fade", { keys, fade: b.dataset.fd }); }));

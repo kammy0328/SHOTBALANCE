@@ -22,6 +22,7 @@ const lutR = new Uint8Array(256), lutG = new Uint8Array(256), lutB = new Uint8Ar
 // 채도 미리보기: 로그(log2 선형)에서 색도를 sat 배 한다. balance/color/lut.py 의 saturate 와 같은 식이다.
 // (실제 연산은 DI 코드값에서 한다. DI 는 0.0733 코드 = 1 스톱이라 κ 를 그만큼 환산한다)
 const W0 = 0.25, W1 = 0.6, W2 = 0.15, KAP = 40 * 0.07329248;
+const L18 = Math.log2(0.18);
 const TN = 2048, TLO = -12, TRANGE = 20;
 const TONE = new Uint8Array(TN);
 for (let i = 0; i < TN; i++) TONE[i] = srgb8(Math.pow(1 - Math.exp(-K * Math.pow(2, TLO + (i / (TN - 1)) * TRANGE)), G));
@@ -211,14 +212,32 @@ export class Thumbs {
     if (!this.raf) this.raf = requestAnimationFrame((t) => this._tick(t));
   }
 
-  /** 채도 배수와 밀도. 값이 바뀌면 다시 그린다 (트윈 없이). */
-  setLook(id, sat, den) {
+  /** 대비 · 채도 배수와 밀도. 값이 바뀌면 다시 그린다 (트윈 없이). 순서는 Resolve 의 MATCH LUT 와 같다: 대비 → 채도. */
+  setLook(id, sat, den, con = 1) {
     const it = this.items.get(id);
-    if (!it || (Math.abs(it.sat - sat) < 0.002 && it.den === den)) return;
+    if (!it || (Math.abs(it.sat - sat) < 0.002 && it.den === den && Math.abs((it.con || 1) - con) < 0.002)) return;
     it.sat = sat;
     it.den = den;
+    it.con = con;
     it.dirty = true;
     if (it.visible) this._draw(it);
+  }
+
+  /** TRIM(블랙 레벨 · 다듬기 · 필름 페이드)의 근사: 화면 신호에서 겹칠 3D LUT. url 이 없으면 끈다. */
+  setPost(id, url) {
+    const it = this.items.get(id);
+    if (!it || it.postUrl === url) return;
+    it.postUrl = url;
+    if (!url) { it.post = null; it.dirty = true; if (it.visible) this._draw(it); return; }
+    fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null)).then((buf) => {
+      if (!buf || it.postUrl !== url) return;
+      const b = new Uint8Array(buf), n = b[0], v = new Uint16Array(buf.slice(1));
+      const t = new Float32Array(v.length);
+      for (let i = 0; i < v.length; i++) t[i] = v[i] / 65535;
+      it.post = { n, t };
+      it.dirty = true;
+      if (it.visible) this._draw(it);
+    }).catch(() => {});
   }
 
   _tick(now) {
@@ -249,7 +268,8 @@ export class Thumbs {
       return;
     }
     const s = it.src, o = it.out.data, c = it.cur;
-    if (Math.abs(it.sat - 1) < 0.004) {
+    const con = it.con || 1;
+    if (Math.abs(it.sat - 1) < 0.004 && Math.abs(con - 1) < 0.004) {
       buildLut(c[0], c[3], lutR); buildLut(c[1], c[4], lutG); buildLut(c[2], c[5], lutB);
       for (let i = 0, n = s.length; i < n; i += 4) {
         o[i] = lutR[s[i]]; o[i + 1] = lutG[s[i + 1]]; o[i + 2] = lutB[s[i + 2]]; o[i + 3] = 255;
@@ -257,9 +277,14 @@ export class Thumbs {
     } else {
       const sat = it.sat, den = it.den;
       for (let i = 0, n = s.length; i < n; i += 4) {
-        const lr = Math.log2(Math.max(PRE[s[i]] * c[0] + c[3], 1e-5));
-        const lg = Math.log2(Math.max(PRE[s[i + 1]] * c[1] + c[4], 1e-5));
-        const lb = Math.log2(Math.max(PRE[s[i + 2]] * c[2] + c[5], 1e-5));
+        let lr = Math.log2(Math.max(PRE[s[i]] * c[0] + c[3], 1e-5));
+        let lg = Math.log2(Math.max(PRE[s[i + 1]] * c[1] + c[4], 1e-5));
+        let lb = Math.log2(Math.max(PRE[s[i + 2]] * c[2] + c[5], 1e-5));
+        if (con !== 1) {
+          // 대비: 로그에서 18% 그레이를 기준으로 밝기만 (세 채널에 같은 양). lut.py 의 contrast 와 같은 식 (DI 는 로그2 에 비례)
+          const d = (con - 1) * (W0 * lr + W1 * lg + W2 * lb - L18);
+          lr += d; lg += d; lb += d;
+        }
         const mean = W0 * lr + W1 * lg + W2 * lb;
         let p = mean;
         if (den > 0) {
@@ -270,6 +295,7 @@ export class Thumbs {
         o[i] = tone(p + sat * (lr - p)); o[i + 1] = tone(p + sat * (lg - p)); o[i + 2] = tone(p + sat * (lb - p)); o[i + 3] = 255;
       }
     }
+    if (it.post && !it.raw) o.set(applyLut3(it.post, o));
     it.ctx.putImageData(it.out, 0, 0);
     it.dirty = false;
   }

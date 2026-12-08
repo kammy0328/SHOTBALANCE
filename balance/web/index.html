@@ -113,7 +113,14 @@
         </div>
       </div>
 
-      <section class="m-exposure">
+      <div class="m-tabs" id="m-tabs" role="tablist" aria-label="조정 종류">
+        <button role="tab" data-tab="exp">노출 · WB<i></i></button>
+        <button role="tab" data-tab="tone">대비 · 채도<i></i></button>
+        <button role="tab" data-tab="fin">마감<i></i></button>
+        <button role="tab" data-tab="info">정보<i></i></button>
+      </div>
+
+      <section data-tab="exp" class="m-exposure">
         <div class="readout" id="readout" aria-live="polite">
           <span class="readout-val" id="readout-val">0</span>
           <span class="readout-unit">스톱</span>
@@ -130,7 +137,7 @@
         <div class="dial-hint"><span>한 번에 <b class="num"><span class="frac">1/3</span></b> 스톱</span><span>Shift <b class="num"><span class="frac">1/10</span></b></span><span>Ctrl <b class="num">1</b></span></div>
       </section>
 
-      <section class="m-layers" id="m-layers">
+      <section data-tab="exp" class="m-layers" id="m-layers">
         <div class="layer" id="layer-auto">
           <span class="layer-name">자동 매칭</span>
           <span class="layer-bar"><i></i></span>
@@ -159,7 +166,7 @@
         </div>
       </section>
 
-      <section class="m-wb">
+      <section data-tab="exp" class="m-wb">
         <div class="m-sub">
           <span>화이트밸런스</span>
           <button class="switch" id="sw-wb" role="switch" aria-checked="true" aria-label="자동 화이트밸런스 사용"><i></i></button>
@@ -181,7 +188,7 @@
         <div class="wb-note" id="wb-note"></div>
       </section>
 
-      <section class="m-sat" id="m-con">
+      <section data-tab="tone" class="m-sat" id="m-con">
         <div class="m-sub">
           <span>대비 <small class="m-hint">피벗 0.336 (18% 그레이)</small></span>
           <span class="sat-val num" id="con-val">100%</span>
@@ -195,7 +202,7 @@
         <div class="wb-note" id="con-note"></div>
       </section>
 
-      <section class="m-sat" id="m-sat">
+      <section data-tab="tone" class="m-sat" id="m-sat">
         <div class="m-sub">
           <span>채도</span>
           <span class="sat-val num" id="sat-val">100%</span>
@@ -210,7 +217,13 @@
         <div class="wb-note" id="sat-note"></div>
       </section>
 
-      <section class="m-adj" id="m-tb" hidden>
+      <section data-tab="fin" class="m-empty" id="m-fin-empty" hidden>
+        <p>마감 노드가 없습니다.</p>
+        <p class="dim">LOOK 뒤에 <b>TRIM</b>, LOOK 앞에 <b>ADJ</b> 노드를 만들면 블랙 레벨 · 필름 페이드 · 암부 디테일을 여기서 조정합니다.</p>
+        <button class="btn" data-do="node-guide">노드 구성 보기</button>
+      </section>
+
+      <section data-tab="fin" class="m-adj" id="m-tb" hidden>
         <div class="m-sub">
           <span>블랙 레벨 (TRIM) <small id="tb-scope"></small></span>
           <span class="sat-val num" id="tb-val"></span>
@@ -224,7 +237,7 @@
         <div class="wb-note" id="tb-note"></div>
       </section>
 
-      <section class="m-adj" id="m-fade" hidden>
+      <section data-tab="fin" class="m-adj" id="m-fade" hidden>
         <div class="m-sub">
           <span>필름 페이드 <small id="fd-scope"></small></span>
           <span class="sat-val num" id="fd-val"></span>
@@ -244,7 +257,7 @@
         <div class="wb-note" id="fd-note"></div>
       </section>
 
-      <section class="m-adj" id="m-adj" hidden>
+      <section data-tab="fin" class="m-adj" id="m-adj" hidden>
         <div class="m-sub">
           <span>암부 디테일 <small id="adj-scope"></small></span>
           <span class="sat-val num" id="adj-val"></span>
@@ -264,7 +277,7 @@
         <button class="act" id="act-exclude" title="자동 매칭에서 빼기 (X)"><svg><use href="#i-ban"/></svg><span>매칭 제외</span></button>
       </section>
 
-      <section class="m-info" id="m-info">
+      <section data-tab="info" class="m-info" id="m-info">
         <label class="field">
           <span class="field-name">입력 색공간</span>
           <select id="sel-space"></select>
@@ -273,7 +286,7 @@
         <ul class="notes" id="notes"></ul>
       </section>
 
-      <section class="m-group" id="m-group" hidden>
+      <section data-tab="info" class="m-group" id="m-group" hidden>
         <label class="field">
           <span class="field-name">그룹 이름</span>
           <input type="text" id="g-name" maxlength="40" spellcheck="false">
