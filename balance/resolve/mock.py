@@ -231,6 +231,8 @@ class MockProject:
     # 노드 점검용: 재생헤드에 있는 클립의 CDL 을 흉내 내 스틸을 만든다
     node_linear, lum_mix, node_dead = True, 0.0, False
     finish_look = os.environ.get("BALANCE_DEMO_LOOK") == "1"      # 데모에서 마지막 다듬기를 눈으로 볼 때
+    render_shots = os.environ.get("BALANCE_DEMO_LOOK") == "1"     # 스틸에 실제 컷의 프레임을 그린다
+    trim_display = False                                          # TRIM 노드가 출력 변환 뒤에 있는 구성
 
     def ExportCurrentFrameAsStill(self, path):
         """재생헤드 프레임을 그려 내보낸다. 노드 순서: EXPOSURE(리니어 게인) → 룩 → TRIM(CDL, LUT) → 출력 변환 → 그레인.
@@ -257,8 +259,16 @@ class MockProject:
         if self.node_dead:
             slope = np.ones(3)
         peak = (0.5, 0.5, 0.75, 1.5)[seed % 4] if look else 1.0           # 하이라이트가 유난히 센 컷
-        x = np.linspace(0.0, 1.0, 320)[None, :, None] ** 2.2 * 0.9 * peak * np.ones((180, 1, 3)) * np.array([1.0, 0.8, 0.7])
-        if look:
+        shot = getattr(item, "shot", None)
+        if self.render_shots and shot is not None:
+            # 실제 컷의 프레임을 그린다 (데모 · 썸네일 테스트). 노출 노드의 게인은 아래에서 곱한다
+            from ..media.synthetic import SyntheticSource
+            src_frame = int(getattr(item, "src_in", 0)) + max(0, frame - int(item.GetStart()))
+            code0 = SyntheticSource(shot).read(src_frame, 480)
+            x = np.maximum(spaces.to_dwg_linear(code0, shot.tagged or shot.space), 0.0)
+        else:
+            x = np.linspace(0.0, 1.0, 320)[None, :, None] ** 2.2 * 0.9 * peak * np.ones((180, 1, 3)) * np.array([1.0, 0.8, 0.7])
+        if look and not (self.render_shots and shot is not None):
             # 아래쪽 띠: 채도가 높은 색 네 가지. 컷마다 세기가 다르다 (LED · 의상)
             satk = (0.5, 0.8, 1.0, 1.6, 2.4)[seed % 5]
             base = np.array([[0.30, 0.05, 0.05], [0.05, 0.08, 0.40], [0.30, 0.04, 0.30], [0.05, 0.30, 0.08]])
@@ -278,18 +288,29 @@ class MockProject:
         if look:
             lift, crush = (seed % 5) * 0.004, 1.0 + (seed % 3 - 1) * 0.02
             cast = np.array([[0, 0, 0], [0.004, 0, 0], [0, 0, 0.005], [-0.002, 0.003, 0]], float)[(seed // 2) % 4]
+            con = (1.0, 0.88, 1.12, 1.0)[(seed // 3) % 4]                      # 컷마다 다른 미드톤 대비
+            code = 0.45 + (code - 0.45) * con
             code = code * crush + lift + cast
-        code = np.clip(code * vec(trim, "Slope", "1 1 1") + vec(trim, "Offset", "0 0 0"), 0, 1)      # TRIM 의 CDL (타임라인 로그)
         lut_path = graph.luts.get(labels.index("trim") + 1, "") if "trim" in labels else ""
-        if lut_path and self.lut_root is not None:
-            code = _apply_cube(os.path.join(str(self.lut_root), lut_path), code)                    # TRIM 의 LUT
+        cube = os.path.join(str(self.lut_root), lut_path) if lut_path and self.lut_root is not None else None
+        if not self.trim_display:
+            code = np.clip(code * vec(trim, "Slope", "1 1 1") + vec(trim, "Offset", "0 0 0"), 0, 1)      # TRIM 의 CDL (타임라인 로그)
+            if cube:
+                code = _apply_cube(cube, code)                                                          # TRIM 의 LUT
         lin = 2.0 ** ((code - 0.5327) / 0.0754) - 0.0075
         img = np.clip(np.maximum(lin, 0) / (np.maximum(lin, 0) + 0.6) * 1.6, 0, 1) ** (1 / 2.4)
+        if self.trim_display:                                   # 수동 CST 구성: TRIM 이 출력 변환 뒤에 있다
+            img = np.clip(img * vec(trim, "Slope", "1 1 1") + vec(trim, "Offset", "0 0 0"), 0, 1)
+            if cube:
+                img = _apply_cube(cube, img)
         if look:
             # 원본 노이즈 + 켜져 있는 그레인 노드 (라벨이 grain 으로 시작. 뒤에 있는 노드일수록 세다)
             enabled = getattr(graph, "enabled", None) or {}
             grains = [i + 1 for i, lb in enumerate(labels) if lb.startswith("grain")]
             var = (0.002 + (seed % 4) * 0.002) ** 2
+            if any(enabled.get(i + 1, True) for i, lb in enumerate(labels) if lb.startswith("nr")):
+                var *= 0.1                                   # NR (Neat Video) 이 켜져 있으면 원본 노이즈가 준다
+                self.nr_renders = getattr(self, "nr_renders", 0) + 1
             for k, idx in enumerate(grains):
                 if enabled.get(idx, True):
                     var += (0.004 * (k + 1)) ** 2

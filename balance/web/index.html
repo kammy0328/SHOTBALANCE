@@ -34,6 +34,7 @@
       <button class="icon-btn" id="btn-redo" title="다시 실행 (Ctrl+Shift+Z)" aria-label="다시 실행"><svg><use href="#i-redo"/></svg></button>
       <span class="bar-gap"></span>
       <button class="icon-btn" id="btn-rescan" title="타임라인 다시 읽기" aria-label="타임라인 다시 읽기"><svg><use href="#i-refresh"/></svg></button>
+      <button class="qc-btn" id="btn-qc" title="그레이딩된 화면에서 노출 · 대비 · 채도 · 색이 튀는 컷과 경계를 찾습니다" aria-haspopup="dialog"><svg><use href="#i-target"/></svg><span>검수</span><b id="qc-count" hidden></b></button>
       <button class="icon-btn" id="btn-settings" title="설정" aria-label="설정" aria-haspopup="dialog"><svg><use href="#i-sliders"/></svg></button>
       <button class="icon-btn" id="btn-help" title="단축키 (?)" aria-label="단축키"><svg><use href="#i-key"/></svg></button>
       <button class="apply-btn" id="btn-apply" hidden>Resolve 에 적용</button>
@@ -65,6 +66,11 @@
           <button data-v="cut" class="is-on" title="컷 보기">컷</button>
           <button data-v="edge" title="컷이 바뀌는 지점의 앞뒤 프레임을 나란히 봅니다 (B)">경계</button>
         </div>
+        <div class="seg" id="seg-src" role="group" aria-label="썸네일">
+          <button data-v="sb" class="is-on" title="ShotBalance 가 원본에서 그린 그림에 보정값을 입혀 봅니다">ShotBalance</button>
+          <button data-v="resolve" title="Resolve 에서 그레이딩된 화면을 받아 그대로 봅니다. 마우스를 올려 훑어볼 때는 같은 색 변환을 입힌 프레임을 보여 줍니다">Resolve 화면</button>
+        </div>
+        <button class="icon-btn" id="btn-thumbs" title="썸네일 다시 불러오기 (고른 컷, 없으면 전체)" aria-label="썸네일 다시 불러오기"><svg><use href="#i-refresh"/></svg></button>
         <div class="seg" id="seg-compare" role="group" aria-label="미리보기">
           <button data-v="after" class="is-on" title="보정 후 미리보기">보정 후</button>
           <button data-v="before" title="촬영본 그대로 (\ 누르고 있기)">촬영본</button>

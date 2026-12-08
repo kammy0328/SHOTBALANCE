@@ -91,9 +91,13 @@ def _actions(engine: Engine, quit_cb):
         "models": lambda d: engine.download_models(bool(d.get("hq"))),
         "finish": lambda d: engine.finish(str(d.get("action", "run")), d.get("keys"), d.get("parts"),
                                           str(d.get("tint", "neutral")), float(d.get("sat_top", 0.25))),
+        "qc": lambda d: engine.qc(d.get("keys"), str(d.get("strict", "normal"))),
+        "thumbs/resolve": lambda d: engine.grab_thumbs(d.get("keys")),
+        "thumbs/reload": lambda d: engine.reload_thumbs(d.get("keys")),
         "grain/auto": lambda d: engine.grain_auto(float(d.get("target", 0.85))),
         "nodes": lambda d: engine.set_nodes(str(d.get("which", "")), bool(d.get("on")), d.get("keys")),
-        "nodes/auto": lambda d: engine.auto_nr(float(d.get("threshold", 0))),
+        "nodes/auto": lambda d: engine.auto_nr(float(d.get("threshold", 0)), str(d.get("basis", "source"))),
+        "nodes/measure": lambda d: engine.nr_measure(d.get("keys")),
         "analyze/all": lambda d: engine.analyze_all(),
         "group/export": lambda d: engine.export_groups(),
         "check": lambda d: engine.check_node(str(d.get("key", ""))),
@@ -150,7 +154,8 @@ def make_handler(engine: Engine, hub: Hub, quit_cb):
                 p = engine.thumb_path(path[len("/thumb/"):])
                 if p is None:
                     return self._send(404, b"", "text/plain")
-                return self._send(200, p.read_bytes(), "image/jpeg", "public, max-age=31536000, immutable")
+                kind = "application/octet-stream" if p.suffix == ".lut" else "image/jpeg"
+                return self._send(200, p.read_bytes(), kind, "public, max-age=31536000, immutable")
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
             target = (web / rel).resolve()
             if web not in target.parents and target != web or not target.is_file():

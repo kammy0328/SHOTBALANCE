@@ -29,6 +29,26 @@ const tone = (l) => TONE[Math.max(0, Math.min(TN - 1, ((l - TLO) * ((TN - 1) / T
 const DUR = 380;
 const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+/** 3D LUT (축 순서 [B][G][R], 값 0~1) 를 8비트 RGBA 에 삼선형 보간으로 입힌다. */
+function applyLut3(lut, src) {
+  const n = lut.n, t = lut.t, m = n - 1, out = new Uint8ClampedArray(src.length);
+  for (let i = 0; i < src.length; i += 4) {
+    const fr = (src[i] / 255) * m, fg = (src[i + 1] / 255) * m, fb = (src[i + 2] / 255) * m;
+    const r0 = Math.min(fr | 0, m - 1), g0 = Math.min(fg | 0, m - 1), b0 = Math.min(fb | 0, m - 1);
+    const dr = fr - r0, dg = fg - g0, db = fb - b0;
+    for (let c = 0; c < 3; c++) {
+      const at = (b, g, r) => t[((b * n + g) * n + r) * 3 + c];
+      const c00 = at(b0, g0, r0) * (1 - dr) + at(b0, g0, r0 + 1) * dr;
+      const c01 = at(b0, g0 + 1, r0) * (1 - dr) + at(b0, g0 + 1, r0 + 1) * dr;
+      const c10 = at(b0 + 1, g0, r0) * (1 - dr) + at(b0 + 1, g0, r0 + 1) * dr;
+      const c11 = at(b0 + 1, g0 + 1, r0) * (1 - dr) + at(b0 + 1, g0 + 1, r0 + 1) * dr;
+      out[i + c] = ((c00 * (1 - dg) + c01 * dg) * (1 - db) + (c10 * (1 - dg) + c11 * dg) * db) * 255 + 0.5;
+    }
+    out[i + 3] = 255;
+  }
+  return out;
+}
+
 export class Thumbs {
   constructor() {
     this.items = new Map();       // id → item
@@ -100,6 +120,27 @@ export class Thumbs {
       .catch(() => viaImg(url, false));
   }
 
+  /** raw: 원본을 그대로 그린다 (Resolve 에서 받은 그레이딩된 그림). lutUrl: 훑어볼 때 필름스트립 프레임에 입힐 3D LUT. */
+  setRaw(id, raw, lutUrl) {
+    const it = this.items.get(id);
+    if (!it) return;
+    const was = !!it.raw;
+    it.raw = !!raw;
+    if (it.rlutUrl !== lutUrl) {
+      it.rlutUrl = lutUrl; it.rlut = null;
+      if (lutUrl) {
+        fetch(lutUrl).then((r) => (r.ok ? r.arrayBuffer() : null)).then((buf) => {
+          if (!buf || it.rlutUrl !== lutUrl) return;
+          const b = new Uint8Array(buf), n = b[0], v = new Uint16Array(buf.slice(1));
+          const t = new Float32Array(v.length);
+          for (let i = 0; i < v.length; i++) t[i] = v[i] / 65535;
+          it.rlut = { n, t };
+        }).catch(() => {});
+      }
+    }
+    if (was !== it.raw) this._draw(it, true);
+  }
+
   /** 훑어보기: 필름스트립(가로로 n 장 붙인 그림)의 k 번째 프레임을 같은 보정으로 보여 준다. */
   scrub(id, url, n, k) {
     const it = this.items.get(id);
@@ -115,7 +156,8 @@ export class Thumbs {
         const o = (y * st.w + kk * tw) * 4;
         it.tile.set(st.data.subarray(o, o + tw * 4), y * tw * 4);
       }
-      it.src = it.tile;
+      it.src = it.raw && it.rlut ? applyLut3(it.rlut, it.tile) : it.tile;
+      it.scrubRaw = !!(it.raw && it.rlut);
       this._draw(it, true);
     };
     if (it.strip && it.strip.url === url) { it.strip.k = k; if (it.strip.data) show(it.strip); return; }
@@ -145,6 +187,7 @@ export class Thumbs {
     if (it.canvas.width !== m.w || it.canvas.height !== m.h) { it.canvas.width = m.w; it.canvas.height = m.h; }
     it.out = it.ctx.createImageData(m.w, m.h);
     it.src = m.src;
+    it.scrubRaw = false;
     this._draw(it, true);
   }
 
@@ -197,6 +240,14 @@ export class Thumbs {
   _draw(it, force = false) {
     if (!it.src || !it.out) return;
     if (!it.visible && !force) { it.dirty = true; return; }
+    // Resolve 에서 받은 그림은 이미 그레이딩돼 있다: 그대로 그린다. 훑어보는 프레임은 LUT 를 입힌 것을 그대로.
+    // (LUT 를 못 받았으면 훑어보는 프레임은 ShotBalance 의 보정으로 그린다)
+    if ((it.raw && !it.main) || it.scrubRaw) {
+      it.out.data.set(it.src);
+      it.ctx.putImageData(it.out, 0, 0);
+      it.dirty = false;
+      return;
+    }
     const s = it.src, o = it.out.data, c = it.cur;
     if (Math.abs(it.sat - 1) < 0.004) {
       buildLut(c[0], c[3], lutR); buildLut(c[1], c[4], lutG); buildLut(c[2], c[5], lutB);

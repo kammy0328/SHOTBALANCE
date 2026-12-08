@@ -33,6 +33,6 @@ if sys.platform == "darwin":
         name="ShotBalance.app",
         icon=None,
         bundle_identifier="com.kammy0328.shotbalance",
-        info_plist={"CFBundleShortVersionString": "0.5.0", "NSHighResolutionCapable": True,
+        info_plist={"CFBundleShortVersionString": "0.6.3", "NSHighResolutionCapable": True,
                     "LSMinimumSystemVersion": "12.0"},
     )

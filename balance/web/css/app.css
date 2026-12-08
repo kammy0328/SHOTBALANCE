@@ -383,6 +383,22 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 .notes li.is-warn svg { color: var(--warn); }
 .m-group .tiny-btn { margin-top: 12px; }
 .rail-foot { display: grid; gap: 6px; }
+.qc-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--k3);
+  background: transparent; color: var(--k7); font: 500 12.5px/1 var(--font); cursor: pointer; }
+.qc-btn svg { width: 14px; height: 14px; }
+.qc-btn:hover:not(:disabled) { border-color: var(--k5); color: var(--k8); }
+.qc-btn:disabled { opacity: .45; cursor: default; }
+.qc-btn b { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: #e2554b; color: #fff; font: 600 11px/18px var(--font); text-align: center; }
+.qc-list { max-height: 320px; overflow: auto; margin: 0 8px 10px; display: grid; gap: 2px; }
+.qc-item { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: center; text-align: left; padding: 7px 8px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--k7); font: 12.5px/1.35 var(--font); cursor: pointer; }
+.qc-item:hover, .qc-item.is-on { background: var(--k2); color: var(--k8); }
+.qc-item small { color: var(--k5); font-size: 11px; white-space: nowrap; }
+.qc-dot { width: 7px; height: 7px; border-radius: 50%; background: #d9a441; }
+.qc-item.is-err .qc-dot { background: #e2554b; }
+.tag.t-err { color: #e2554b; }
+.cut.is-rthumb .frame::after { content: "Resolve"; position: absolute; right: 6px; bottom: 5px; font: 600 9.5px/1 var(--font); letter-spacing: .02em;
+  color: rgba(255,255,255,.8); background: rgba(0,0,0,.45); padding: 3px 5px; border-radius: 3px; pointer-events: none; }
 .pop.is-fin { width: 560px; max-width: 560px; max-height: calc(100vh - 80px); overflow: auto; }
 .fin-part { cursor: pointer; }
 .fin-part input { flex: none; width: 15px; height: 15px; accent-color: var(--k8); }
