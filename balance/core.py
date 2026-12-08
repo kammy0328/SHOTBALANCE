@@ -263,6 +263,77 @@ class Engine:
         return dict(manual=manual, idt=idt, odt=odt, by="tool" if cst else ("label" if named else None),
                     exposure_before_idt=bool(manual and exp is not None and exp < idt))
 
+    # 노드의 순서 (앞에서 뒤로). 컷에 있는 것끼리만 순서를 본다
+    ROLE_ORDER = ("nr", "idt", "exposure", "match", "adj", "look", "trim", "grain")
+    ROLE_NAME = {"nr": "NR", "idt": "IDT (CST)", "exposure": "EXPOSURE", "match": "MATCH", "adj": "ADJ", "look": "LOOK",
+                 "trim": "TRIM", "grain": "Grain"}
+
+    def _roles(self, cut: dict) -> dict:
+        """컷의 노드 중 ShotBalance 가 다루는 것의 번호 {역할: [번호…]}."""
+        st = self.store.settings
+        labels = cut.get("labels") or []
+        exact = lambda name: [i + 1 for i, lb in enumerate(labels) if lb == st[name].strip().lower()]      # noqa: E731
+        prefix = lambda name: [i + 1 for i, lb in enumerate(labels) if lb.startswith(st[name].strip().lower())]  # noqa: E731
+        cm = self._cm(cut)
+        look = prefix("look_label") or ([cm["odt"]] if cm["manual"] and cm["odt"] else [])
+        return dict(nr=prefix("nr_label"), idt=[cm["idt"]] if cm["idt"] else [], exposure=exact("node_label"),
+                    match=exact("match_label"), adj=exact("adj_label"), look=look, trim=exact("trim_label"),
+                    grain=prefix("grain_label"))
+
+    def _node_check(self, cut: dict) -> list[tuple[str, str, str]]:
+        """노드 구성의 문제 (코드, 설명, warn|error). 권장 순서: NR → IDT → EXPOSURE → MATCH → ADJ → LOOK → TRIM → Grain."""
+        r = self._roles(cut)
+        out: list[tuple[str, str, str]] = []
+        name = self.ROLE_NAME
+        for role in ("exposure", "match", "adj", "trim"):
+            if len(r[role]) > 1:
+                out.append((f"dup_{role}", f"라벨이 {name[role]} 인 노드가 {len(r[role])}개 있습니다. 하나만 두세요 (값은 첫 번째에만 씁니다)", "error"))
+        first = {k: (v[0] if k != "grain" else min(v)) for k, v in r.items() if v}
+        last = {k: max(v) for k, v in r.items() if v}
+        present = [k for k in self.ROLE_ORDER if k in first]
+        for i, a in enumerate(present):
+            for b in present[i + 1:]:
+                if last[a] > first[b] and not (a == "look" and b == "trim" and first["trim"] > first["look"]):
+                    lvl = "error" if (a, b) in (("idt", "exposure"), ("adj", "look"), ("look", "trim"), ("exposure", "match"),
+                                                 ("match", "adj")) else "warn"
+                    if a == "nr" and b == "idt":
+                        msg = "NR 이 IDT 뒤에 있습니다. Neat Video 는 보통 카메라 원본(IDT 앞)에서 거는 것이 노이즈를 잘 잡습니다"
+                    elif a == "idt" and b == "exposure":
+                        msg = "EXPOSURE 가 IDT 앞(카메라 로그)에 있습니다. 노출 계산은 IDT 뒤(DWG/Intermediate)를 가정합니다: IDT 뒤로 옮기세요"
+                    elif a == "adj" and b == "look":
+                        msg = "ADJ 가 LOOK 뒤에 있습니다. 암부 디테일은 LOOK 앞에서 걸어야 합니다"
+                    elif a == "look" and b == "trim":
+                        msg = "TRIM 이 LOOK 앞에 있습니다. TRIM 은 LOOK 뒤, Grain 바로 앞에 두세요"
+                    elif b == "grain":
+                        msg = f"Grain 이 {name[a]} 앞에 있습니다. Grain 은 맨 뒤에 두세요"
+                    else:
+                        msg = f"{name[b]} 가 {name[a]} 앞에 있습니다. 순서: {' → '.join(name[k] for k in present)}"
+                    out.append((f"order_{a}_{b}", msg, lvl))
+        if r["adj"] and not r["look"]:
+            out.append(("adj_no_look", "ADJ 는 있는데 LOOK 노드가 없습니다. 필름 룩 OFX 노드의 라벨을 LOOK 으로 바꾸세요", "warn"))
+        if r["look"] and not r["adj"]:
+            out.append(("look_no_adj", "LOOK 바로 앞에 ADJ 노드를 만들면 암부 디테일을 쓸 수 있습니다", "info"))
+        if self.conn.get("rcm") and r["idt"]:
+            out.append(("rcm_and_cst", "프로젝트가 DaVinci 컬러 매니지먼트(RCM)인데 노드에 CST 가 있습니다. 입력 변환이 두 번 걸리지 않는지 확인하세요", "warn"))
+        return out
+
+    def _node_summary(self) -> dict:
+        """타임라인 전체의 노드 구성 문제를 문제별로 묶는다."""
+        by: dict[str, dict] = {}
+        for c in self.cuts:
+            for code, text, lvl in self._node_check(c):
+                it = by.setdefault(code, dict(code=code, text=text, level=lvl, cuts=[], keys=[]))
+                it["cuts"].append(c["index"])
+                it["keys"].append(c["key"])
+        order = {"error": 0, "warn": 1, "info": 2}
+        return dict(issues=sorted(by.values(), key=lambda i: (order[i["level"]], -len(i["cuts"]))),
+                    labels={k: self.ROLE_NAME[k] for k in self.ROLE_ORDER} | {
+                        "nr": self.store.settings["nr_label"], "exposure": self.store.settings["node_label"],
+                        "match": self.store.settings["match_label"], "adj": self.store.settings["adj_label"],
+                        "look": self.store.settings["look_label"], "trim": self.store.settings["trim_label"],
+                        "grain": self.store.settings["grain_label"]},
+                    manual=any(self._cm(c)["manual"] for c in self.cuts), rcm=bool(self.conn.get("rcm")))
+
     def _space_for(self, cut: dict, guess: dict | None = None) -> tuple[str, str]:
         st = self.store.settings
         user = self.store.cuts.get(cut["key"], {}).get("space")
@@ -838,7 +909,8 @@ class Engine:
                     return rgb, p
         return None, None
 
-    def finish(self, action: str = "run", keys=None, parts=None, tint: str = "neutral", sat_top: float = 0.25) -> None:
+    def finish(self, action: str = "run", keys=None, parts=None, tint: str = "neutral", sat_top: float = 0.25,
+               floor: float | None = None) -> None:
         """그레이딩이 끝난 화면을 스틸로 재서 TRIM 노드의 LUT 로 맞춘다 (resolve/finish.py, color/finlut.py).
         action: run = 재고 맞춘다, measure = 재기만 한다, reset = TRIM 에 쓴 값을 지운다.
         parts: 맞출 것.  tint: neutral = 블랙을 무채색으로, match = 전체의 블랙 색에 맞춘다.
@@ -846,6 +918,10 @@ class Engine:
         from .resolve import finish as fin
         from .color import finlut
         parts = [p for p in (parts or fin.PARTS) if p in fin.PARTS]
+        if floor is not None:
+            floor = float(min(max(floor, 0.0), 0.08))          # 블랙 바닥 목표 (화면 신호 0~8%)
+            if "levels" not in parts:
+                parts.append("levels")
         sat_q = float(min(max(1.0 - float(sat_top), 0.3), 0.95))
         with self.lock:
             if self.session is None or self.store is None or self.job is not None:
@@ -1038,7 +1114,7 @@ class Engine:
                         rows.append(dict(key=c["key"], id=c["id"], index=c["index"], group=group_of.get(c["id"]),
                                          **lv, src_con=source_con(c), status="same", why=[], did=[]))
                     step()
-                tg = fin.targets(rows + prev_rows, tint, sat_q)
+                tg = fin.targets(rows + prev_rows, tint, sat_q, floor)
                 by = {c["id"]: c for c in cuts}
                 changed = 0
                 # 2) 기준에서 벗어난 컷만 맞춘다
@@ -1160,6 +1236,7 @@ class Engine:
                                 got = shoot("d")
                                 if got is None:
                                     break
+                                J = fin.broyden(J, fin.step_of(st["lut"], trial["lut"]), fin.vec(got) - fin.vec(now), free)
                                 st, now, moved = trial, got, True
                                 sc = fin.score(fin.residual(now, cgoal, ref), now) + fin.drift(now, ref, cgoal)
                                 if sc < best[0]:
@@ -1197,7 +1274,26 @@ class Engine:
                     r.update(status="fixed", after={k: now[k] for k in ("black", "black_rgb", "white", "con", "sat", "mid")}, trim=st)
                     changed += 1
                     step()
-                self.last_finish = dict(targets=tg, rows=rows + prev_rows, action=action, parts=parts, tint=tint, sat_top=sat_top,
+                # 블랙 바닥 목표: 화면에 블랙이 없는 컷(밝은 컷)은 잴 수 없다. 같은 룩이니 다른 컷이 블랙을 옮긴 만큼(lift 의 중앙값)을
+                # 그대로 걸어 바닥을 함께 옮긴다
+                if floor is not None and action == "run" and not self.job["cancel"]:
+                    moved = [float(np.mean(r["trim"]["lut"]["lift"]) - np.mean(self._trim_state(None)["lut"]["lift"]))
+                             for r in rows if r["status"] == "fixed" and "levels" in r["did"] and r.get("trim")]
+                    if len(moved) >= 2:
+                        lift = int(round(float(np.median(moved))))
+                        for r in rows:
+                            if "no_black" in r["why"] and "levels" not in r["did"] and (fix_keys is None or r["key"] in fix_keys):
+                                c = by[r["id"]]
+                                st = state_of(c)
+                                st = {**st, "lut": finlut.norm({**st["lut"], "lift": [v + lift for v in st["lut"]["lift"]]})}
+                                if write(c, st):
+                                    with self.lock:
+                                        self.store.cuts[c["key"]]["trim"] = st
+                                    r.update(status="fixed", trim=st)
+                                    r["did"].append("levels")
+                                    r["why"] = [w for w in r["why"] if w != "no_black"] + ["floor_copied"]
+                                    changed += 1
+                self.last_finish = dict(targets=tg, rows=rows + prev_rows, action=action, floor=floor, parts=parts, tint=tint, sat_top=sat_top,
                                         enc=enc_box["enc"])
                 if action == "run":
                     skipped = sum(1 for r in rows if r["status"] == "skip")
@@ -2223,6 +2319,7 @@ class Engine:
                     "densities": list(lut.DENSITIES), "lut_error": self.lut_error,
                     "suggestions": self._suggestions() if self.store is not None else [],
                     "finish": self.last_finish, "grain": self.last_grain, "qc": self.last_qc, "shadow": self.last_shadow,
+                    "node_check": self._node_summary(),
                     "thumb_epoch": self.thumb_epoch}
             if self.job is not None:
                 j = self.job

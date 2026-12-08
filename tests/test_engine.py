@@ -946,3 +946,45 @@ def test_manual_color_management_is_recognized(eng):
         assert not eng._cm(cut)["manual"]
     finally:
         eng.conn.clear(); eng.conn.update(was)
+
+
+def test_finish_black_floor_target(eng):
+    """블랙 바닥 목표: 모든 컷의 블랙을 정한 밝기로 옮긴다 (컷끼리 맞추는 것이 아니라)."""
+    from balance.resolve import finish as fin
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    try:
+        eng.last_finish = None
+        eng.finish("run", parts=["levels"], floor=0.02)
+        wait(lambda: eng.job is None and eng.last_finish is not None, 300)
+        f = eng.last_finish
+        assert f["floor"] == 0.02 and f["targets"]["all"]["black"] == 0.02
+        lv = [r for r in f["rows"] if r["status"] == "fixed" and "levels" in r["did"] and r["black_ok"]
+              and not {"floor_copied", "black_far", "no_response"} & set(r["why"])]
+        print("FLOOR", [(r["index"], round(r["black"], 4), round(r["after"]["black"], 4)) for r in lv])
+        assert len(lv) >= 5
+        for r in lv:
+            assert abs(r["after"]["black"] - 0.02) < max(0.004, 0.4 * abs(r["black"] - 0.02)), (r["index"], r["black"], r["after"]["black"])
+        eng.finish("reset")
+        wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
+    finally:
+        MockProject.finish_look = False
+
+
+def test_node_structure_check(eng):
+    """노드 구성 점검: 순서가 틀린 것, 같은 라벨이 두 개인 것을 알려 준다."""
+    was = dict(eng.conn)
+    try:
+        eng.conn["rcm"] = False
+        ok = dict(key="a", index=1, labels=["nr", "idt", "exposure", "match", "adj", "look", "trim", "grain"],
+                  tools=[[], ["color space transform"], [], [], [], ["dehancer"], [], []], node_index=3)
+        assert [i for i in eng._node_check(ok) if i[2] != "info"] == []
+        bad = dict(key="b", index=2, labels=["idt", "exposure", "look", "adj", "grain", "trim", "exposure"],
+                   tools=[["color space transform"], [], [], [], [], [], []], node_index=2)
+        codes = {c for c, _, _ in eng._node_check(bad)}
+        assert {"dup_exposure", "order_adj_look", "order_trim_grain"} <= codes, codes
+        assert any(lvl == "error" for _, _, lvl in eng._node_check(bad))
+        s = eng.state()
+        assert "node_check" in s and isinstance(s["node_check"]["issues"], list)
+    finally:
+        eng.conn.clear(); eng.conn.update(was)

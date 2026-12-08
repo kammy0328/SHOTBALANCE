@@ -161,10 +161,16 @@ def _con_target(rows: list[dict]) -> float | None:
     return float(np.median(g)) if len(g) >= GROUP_MIN else None
 
 
-def targets(rows: list[dict], tint_mode: str = "neutral", sat_q: float = 0.75) -> dict:
+FLOOR_TOL = 0.06          # 블랙 바닥 목표를 줬을 때 옮길 수 있는 한계 (화면 신호)
+
+
+def targets(rows: list[dict], tint_mode: str = "neutral", sat_q: float = 0.75, floor: float | None = None) -> dict:
     """{"all": 전체 기준, "groups": {그룹 id: 그룹 기준}}. 대비는 그룹 안에서만 견준다 (장면마다 다른 것이 정상이다).
-    채도 상한은 타임라인 전체에서 정한다 (튀는 컷을 누르는 것이 목적이다)."""
+    채도 상한은 타임라인 전체에서 정한다 (튀는 컷을 누르는 것이 목적이다).
+    floor: 블랙 바닥 목표 (화면 신호). 주면 컷끼리 맞추지 않고 모든 컷의 블랙을 이 값으로."""
     out = {"all": _target(rows, tint_mode, sat_q), "groups": {}}
+    if floor is not None:
+        out["all"]["black"], out["all"]["floor"] = float(floor), float(floor)
     out["all"]["con"] = None
     by: dict[str, list] = {}
     for r in rows:
@@ -179,6 +185,8 @@ def targets(rows: list[dict], tint_mode: str = "neutral", sat_q: float = 0.75) -
                     t[f] = out["all"][f]
             if tint_mode == "match" and t["tint_seen"] is not None:
                 t["tint"] = list(t["tint_seen"])
+            if floor is not None:
+                t["black"], t["floor"] = float(floor), float(floor)
             out["groups"][gid] = t
     return out
 
@@ -200,7 +208,7 @@ def plan(lv: dict, tg: dict, parts, slack: float = 1.0) -> dict:
     else:
         if "levels" in parts and tb is not None:
             d = tb - lv["black"]
-            if abs(d) > BLACK_TOL:
+            if abs(d) > (FLOOR_TOL if tg.get("floor") is not None else BLACK_TOL):
                 why.append("black_far")
             elif abs(d) > BLACK_DEAD * slack:
                 goal["black"] = tb
@@ -336,6 +344,31 @@ def jacobian(base: dict, probes: dict) -> np.ndarray:
     if "con" in probes:
         J[:, 4] = (vec(probes["con"]) - b0) / PROBE["con"]
     return J
+
+
+def vec(m: dict) -> np.ndarray:
+    return np.array([*m["black_rgb"], m["white"], m["con"]], float)
+
+
+def step_of(a: dict, b: dict) -> np.ndarray:
+    """두 LUT 매개변수 사이의 단계 차이 [lift R, G, B, gain, 대비]."""
+    qa, qb = finlut.norm(a), finlut.norm(b)
+    return np.array([*(np.array(qb["lift"]) - np.array(qa["lift"])), qb["gain"] - qa["gain"], qb["con"] - qa["con"]], float)
+
+
+def broyden(J: np.ndarray, dx: np.ndarray, dy: np.ndarray, free: list[int]) -> np.ndarray:
+    """한 걸음 움직여 잰 결과로 반응(J)을 고친다 (할선법). 블랙이 0 근처에서 잘려 있으면 처음 잰 반응과 실제가 크게 다르다.
+    고친 반응이 반대 방향이거나 너무 작아지면 그 열은 그대로 둔다."""
+    d = np.zeros(5)
+    d[free] = dx[free]
+    n = float(d @ d)
+    if n < 1e-9:
+        return J
+    J2 = J + np.outer(dy - J @ d, d) / n
+    for f in free:
+        if J2[f, f] * J[f, f] <= 0 or abs(J2[f, f]) < MIN_RESPONSE[f]:
+            J2[:, f] = J[:, f]
+    return J2
 
 
 # 열이 제 항목을 이만큼(단계당) 움직여야 '반응한다'고 본다. 그보다 작으면 그 값으로는 맞출 수 없는 화면이다

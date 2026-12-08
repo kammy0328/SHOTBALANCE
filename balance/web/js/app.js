@@ -248,6 +248,11 @@ function renderEmpty() {
     if (st.lut_error) {
       rows.push(`${icon("i-warn")}<span>Resolve 의 <b>LUT 폴더</b>에 쓸 수 없어 채도 값을 적용하지 못했습니다. 폴더 쓰기 권한을 확인해 주세요.</span>`);
     }
+    const nerr = (st.node_check && st.node_check.issues || []).filter((i) => i.level !== "info");
+    if (nerr.length) {
+      const n = new Set(nerr.flatMap((i) => i.cuts)).size;
+      rows.push(`${icon("i-warn")}<span><b>노드 구성</b>이 맞지 않는 컷이 ${n}개 있습니다: ${F.esc(nerr[0].text)}${nerr.length > 1 ? ` 외 ${nerr.length - 1}가지` : ""}</span><button data-do="node-guide">노드 구성 보기</button>`);
+    }
     // 수동 컬러 매니지먼트 (IDT CST 노드) 를 알아냈을 때
     const man = st.cuts.filter((x) => x.cm);
     if (man.length) {
@@ -847,7 +852,7 @@ function peopleAct(action) {
 
 /* ────────────────────────────────────────────────────── 마지막 다듬기 */
 const FIN_WHY = { no_black: "화면에 블랙이 없음", black_far: "블랙이 많이 다름", white_far: "화이트가 많이 다름", white_clip: "화이트 클리핑",
-  tint_far: "블랙의 색이 큼 (조명색으로 봄)", no_response: "곡선으로 맞출 수 없는 화면", no_group: "대비: 그룹이 없음", no_source: "대비: 원본 프레임이 없음", write_failed: "Resolve 에 값이 걸리지 않음", con_far: "대비가 많이 다름" };
+  tint_far: "블랙의 색이 큼 (조명색으로 봄)", no_response: "곡선으로 맞출 수 없는 화면", no_group: "대비: 그룹이 없음", floor_copied: "블랙이 없는 화면: 다른 컷과 같은 만큼 바닥을 옮김", no_source: "대비: 원본 프레임이 없음", write_failed: "Resolve 에 값이 걸리지 않음", con_far: "대비가 많이 다름" };
 const FIN_PART = { levels: "레벨", tint: "블랙 색", contrast: "대비", rolloff: "롤오프", sat: "채도" };
 const FIN_PARTS = [
   ["levels", "블랙 · 화이트 레벨", "전체 중앙값에서 조금 벗어난 컷의 블랙과 화이트를 맞춥니다"],
@@ -858,7 +863,7 @@ const FIN_PARTS = [
 ];
 function finishPop() {
   const st = ui.st, s = st.settings, f = st.finish, pc = (v) => v == null ? "–" : (v * 100).toFixed(1);
-  const opt = ui.fin || (ui.fin = { parts: new Set(["levels", "tint", "contrast", "rolloff", "sat"]), tint: "neutral", sat_top: 0.25 });
+  const opt = ui.fin || (ui.fin = { parts: new Set(["levels", "tint", "contrast", "rolloff", "sat"]), tint: "neutral", sat_top: 0.25, floor: null });
   const n = st.cuts.filter((c) => c.has_trim).length, wrote = st.cuts.filter((c) => c.trim).length;
   const rows = f ? f.rows.slice().sort((a, b) => a.index - b.index) : [];
   const tg = f ? f.targets.all : null;
@@ -882,6 +887,8 @@ function finishPop() {
     ${FIN_PARTS.map(([k, name, tip]) => `<label class="pop-row fin-part" title="${tip}"><span>${name}<small>${tip}</small></span><input type="checkbox" data-part="${k}"${opt.parts.has(k) ? " checked" : ""}></label>`).join("")}
     <div class="pop-row"><span>${F.esc(s.trim_label)} 노드의 위치<small>${f && f.enc ? `지난번에 알아낸 위치: ${f.enc === "d" ? "출력 변환 뒤 (화면 신호)" : "타임라인 색공간 (로그)"}. ` : ""}자동이면 처음에 재서 알아냅니다</small></span>
       <div class="seg" id="fin-space">${[["auto", "자동"], ["log", "타임라인 색공간"], ["display", "출력 변환 뒤"]].map(([v, t]) => `<button data-v="${v}" class="${(s.trim_space || "auto") === v ? "is-on" : ""}">${t}</button>`).join("")}</div></div>
+    <div class="pop-row"><span>블랙 바닥<small>컷끼리 맞추기만 하거나, 모든 컷의 블랙을 정한 밝기(화면 신호, 감마 2.4 기준)로 옮깁니다. 바닥 근처만 움직이고 미드톤은 그대로입니다. 유튜브용이면 1.5~2% 를 권합니다${tg && tg.floor != null ? `. 지난번 목표 ${(tg.floor * 100).toFixed(1)}%` : ""}</small></span>
+      <div class="seg" id="fin-floor">${[[null, "맞추기만"], [0.015, "1.5%"], [0.02, "2%"], [0.025, "2.5%"]].map(([v, t]) => `<button data-v="${v}" class="${opt.floor === v ? "is-on" : ""}">${t}</button>`).join("")}</div></div>
     <div class="pop-row"><span>블랙의 색을<small>룩에서 일부러 넣은 섀도 색이 있으면 "전체에 맞춤"을 고르세요${tg && tg.tint_seen ? `. 지금 전체의 블랙 색: ${tintTxt(tg.tint_seen)}` : ""}</small></span>
       <div class="seg" id="fin-tint"><button data-v="neutral" class="${opt.tint === "neutral" ? "is-on" : ""}">무채색으로</button><button data-v="match" class="${opt.tint === "match" ? "is-on" : ""}">전체에 맞춤</button></div></div>
     <div class="pop-row"><span>채도를 누를 컷<small>채도가 가장 센 컷부터 이만큼만 누릅니다</small></span>
@@ -896,6 +903,13 @@ function finishPop() {
   p.addEventListener("click", (e) => {
     const sp = e.target.closest("#fin-space button");
     if (sp) { act("settings", { trim_space: sp.dataset.v }); [...sp.parentElement.children].forEach((b) => b.classList.toggle("is-on", b === sp)); return; }
+    const fl = e.target.closest("#fin-floor button");
+    if (fl) {
+      opt.floor = fl.dataset.v === "null" ? null : Number(fl.dataset.v);
+      if (opt.floor != null) { opt.parts.add("levels"); const cb = p.querySelector('input[data-part="levels"]'); if (cb) cb.checked = true; }
+      [...fl.parentElement.children].forEach((b) => b.classList.toggle("is-on", b === fl));
+      return;
+    }
     const sg = e.target.closest("#fin-tint button, #fin-sat button");
     if (sg) {
       if (sg.parentElement.id === "fin-tint") opt.tint = sg.dataset.v; else opt.sat_top = Number(sg.dataset.v);
@@ -906,7 +920,7 @@ function finishPop() {
     const keys = selKeys();
     if (b.dataset.fin !== "reset" && !opt.parts.size) { toast("맞출 것을 하나 이상 고르세요"); return; }
     closePop();
-    act("finish", { action: b.dataset.fin, keys: keys.length ? keys : null, parts: [...opt.parts], tint: opt.tint, sat_top: opt.sat_top });
+    act("finish", { action: b.dataset.fin, keys: keys.length ? keys : null, parts: [...opt.parts], tint: opt.tint, sat_top: opt.sat_top, floor: opt.floor });
     if (b.dataset.fin !== "reset") toast("Resolve 에서 컷마다 스틸을 뽑아 잽니다. 끝날 때까지 Resolve 를 건드리지 마세요");
   });
   p.addEventListener("change", (e) => {
@@ -1251,6 +1265,7 @@ function settingsPop() {
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
     <button class="pop-item" data-do="finish" title="그레이딩을 끝낸 뒤, 컷마다 조금씩 다른 블랙 · 화이트 레벨을 TRIM 노드로 맞춥니다">${icon("i-ring")}마지막 다듬기 (블랙 · 화이트)</button>
+    <button class="pop-item" data-do="node-guide">${icon("i-layers")}노드 구성 보기 · 점검</button>
     <button class="pop-item" data-do="shadow" title="필름 룩(LOOK) 이 뭉개는 블랙 근처를 ADJ 노드에서 미리 펼칩니다">${icon("i-wave")}암부 디테일 (ADJ)</button>
     <button class="pop-item" data-do="nodes">${icon("i-layers")}NR · Grain 노드 켜기/끄기</button>
     <button class="pop-item" data-do="import-groups">${icon("i-plus")}Resolve 의 그룹 가져오기</button>
@@ -1314,15 +1329,49 @@ function helpPop() {
 }
 
 function nodeGuidePop() {
-  const lab = F.esc(ui.st.settings.node_label);
-  return h("div", "pop is-wide", `<h3>${lab} 노드 만들기</h3><ol>
-    <li>컬러 페이지에서 입력 변환(CST 또는 컬러 매니지먼트) <b>바로 다음</b>에 노드를 하나 만듭니다.</li>
-    <li>노드 라벨을 <b>${lab}</b> 로 바꿉니다.</li>
-    <li>노드를 우클릭해 <b>Gamma 를 Linear</b> 로 바꿉니다. (설정에서 Offset 방식을 쓰면 건너뜁니다)</li>
-    <li>프라이머리 팔레트에서 이 노드의 <b>Lum Mix 를 0</b> 으로 둡니다. 0 이 아니면 채널별 게인이 계산한 값 그대로 들어가지 않습니다.</li>
-    <li>이 노드 구성을 나머지 컷에 복사하고, 위의 <b>타임라인 다시 읽기</b>를 누릅니다.</li>
-    <li>채도까지 맞추려면 그 <b>바로 다음</b>에 노드를 하나 더 만들고 라벨을 <b>${F.esc(ui.st.settings.match_label)}</b> 로 바꿉니다. 이 노드의 Gamma 는 그대로 둡니다. 앱이 여기에 LUT 를 겁니다.</li>
-  </ol><div class="pop-foot" style="padding:10px 0 0">프로젝트의 타임라인 색공간은 DaVinci WG/Intermediate 여야 합니다. 두 노드는 ShotBalance 전용으로 두세요. 값을 쓸 때마다 노드의 프라이머리와 LUT 를 덮어씁니다.</div>`);
+  const st = ui.st, s = st.settings, nc = st.node_check || { issues: [], labels: {} }, L = (k) => F.esc(nc.labels[k] || k);
+  const manual = nc.manual || !nc.rcm;
+  const NODES = [
+    ["nr", "NR", "Neat Video 등 노이즈 리덕션. 카메라 원본에서 걸어야 잘 잡힙니다. ShotBalance 가 켜고 끕니다", "선택"],
+    ...(manual ? [["idt", "IDT", "Color Space Transform: 카메라 로그(예: ARRI LogC4) → DaVinci WG / Intermediate. 라벨을 IDT 로", "수동 CM"]] : []),
+    ["exposure", "EXPOSURE", "노출 · 화이트밸런스를 씁니다. 노드 우클릭 → Gamma 를 Linear, 프라이머리 Lum Mix 0", "필수"],
+    ["match", "MATCH", "채도 LUT 를 겁니다. Gamma 는 그대로", "채도 맞출 때"],
+    ["adj", "ADJ", "암부 디테일 LUT 를 겁니다. LOOK 바로 앞. 다른 보정은 넣지 않습니다", "암부 디테일"],
+    ["look", "LOOK", manual ? "필름 에뮬레이션 OFX (DWG/Intermediate → Rec.709 Gamma 2.4). 출력 변환을 OFX 가 하면 출력 CST 는 없습니다" : "룩 노드", "룩"],
+    ["trim", "TRIM", "마지막 다듬기 LUT (블랙 바닥 · 블랙 색 · 대비 · 롤오프 · 채도 상한). LOOK 뒤, Grain 바로 앞", "다듬기"],
+    ["grain", "Grain", "그레인. 맨 뒤. 세기별로 Grain, Grain 2, Grain 3 을 두면 컷마다 골라 켭니다", "선택"],
+  ];
+  const chips = NODES.map(([k, , , tag], i) => `<span class="ng-chip"><b>${L(k)}</b><small>${tag}</small></span>${i < NODES.length - 1 ? "<span class=ng-arrow>→</span>" : ""}`).join("");
+  const issues = nc.issues.map((it, n) => `<button class="qc-item ${it.level === "error" ? "is-err" : it.level === "info" ? "is-info" : ""}" data-ni="${n}">
+      <span class="qc-dot"></span><span class="qc-text">${F.esc(it.text)}</span><small>${it.cuts.length}컷: ${it.cuts.slice(0, 6).map(F.pad2).join(" ")}${it.cuts.length > 6 ? " …" : ""}</small></button>`).join("");
+  const p = h("div", "pop is-wide is-sug is-fin", `<h3>노드 구성</h3>
+    <p class="pop-text">ShotBalance 는 노드 <b>라벨</b>로 노드를 찾습니다 (NR · LOOK · Grain 은 이 이름으로 시작하면 됩니다). 권장 순서:</p>
+    <div class="ng-chain">${chips}</div>
+    <ol class="ng-list">${NODES.map(([k, , what]) => `<li><b>${L(k)}</b>: ${F.esc(what)}</li>`).join("")}</ol>
+    <div class="pop-sep"></div>
+    <div class="pop-row"><span>${issues ? `맞지 않는 곳 ${nc.issues.length}가지` : "지금 타임라인의 노드 구성에서 문제를 찾지 못했습니다"}<small>${issues ? "누르면 그 컷들을 고릅니다" : ""}</small></span></div>
+    ${issues ? `<div class="qc-list">${issues}</div>` : ""}
+    <div class="pop-sep"></div>
+    <div class="pop-row"><span>만드는 방법</span></div>
+    <ol class="ng-list">
+      <li>컬러 페이지에서 한 컷에 위 순서대로 Serial 노드를 만들고, 노드 우클릭 → <b>Node Label</b> 로 이름을 붙입니다.</li>
+      <li>${manual ? `IDT 노드에 Color Space Transform 을 넣습니다 (입력: 카메라 로그, 출력: DaVinci WG / DaVinci Intermediate, Tone mapping 없음).` : `DaVinci 컬러 매니지먼트를 쓰면 IDT 노드는 필요 없습니다.`} LOOK 노드에 필름 룩 OFX 를 넣습니다.</li>
+      <li>EXPOSURE 노드는 우클릭 → Node Gamma 를 <b>Linear</b> 로, 프라이머리 <b>Lum Mix 0</b>.</li>
+      <li>그 컷을 우클릭 → <b>Grab Still</b>. 나머지 컷을 모두 고르고 스틸을 우클릭 → <b>Apply Grade</b> (이미 그레이딩한 컷이 있으면 <b>Append Node Graph</b> 로 붙이고 순서를 확인).</li>
+      <li>위쪽의 <b>타임라인 다시 읽기</b>를 누르면 이 창의 점검이 다시 됩니다.</li>
+    </ol>
+    <div class="pop-foot" style="padding:8px 0 0">EXPOSURE · MATCH · ADJ · TRIM 은 ShotBalance 전용입니다. 값을 쓸 때마다 그 노드의 프라이머리 · LUT 를 덮어씁니다.</div>`);
+  p.addEventListener("click", (e) => {
+    const it = e.target.closest("[data-ni]");
+    if (!it) return;
+    const keys = nc.issues[Number(it.dataset.ni)].keys;
+    const ids = ui.st.cuts.filter((c) => keys.includes(c.key)).map((c) => c.id);
+    if (!ids.length) return;
+    setFilter("all"); ui.sel = new Set(ids); ui.anchor = ids[0]; render();
+    ui.cards.get(ids[0])?.el.scrollIntoView({ block: "center", behavior: "smooth" });
+    $$(".qc-item", p).forEach((b) => b.classList.toggle("is-on", b === it));
+  });
+  return p;
 }
 
 /* ────────────────────────────────────────────────────── 이벤트 연결 */
