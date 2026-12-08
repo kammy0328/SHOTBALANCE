@@ -625,3 +625,13 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 .steps-4 .step span { font-size: 12px; }
 #m-adj .step { justify-content: center; }
 #m-adj small { color: var(--k5); font-weight: 400; margin-left: 4px; }
+
+.sync-btn { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 11px; border-radius: 7px; border: 1px solid var(--k3);
+  background: transparent; color: var(--k5); font: 500 12.5px/1 var(--font); cursor: pointer; white-space: nowrap; }
+.sync-btn .sync-dot { width: 7px; height: 7px; border-radius: 50%; background: #4cc38a; }
+.sync-btn:hover:not(:disabled) { border-color: var(--k5); color: var(--k8); }
+.sync-btn.is-off { color: var(--k9, #fff); border-color: #d9a441; background: rgba(217,164,65,.12); }
+.sync-btn.is-off .sync-dot { background: #d9a441; }
+.sync-btn:disabled { opacity: .5; cursor: default; }
+
+.m-hint { font: 400 11px/1 var(--font); color: var(--k5); margin-left: 4px; }

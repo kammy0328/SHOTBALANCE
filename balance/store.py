@@ -37,8 +37,8 @@ def new_cut() -> dict:
 
 
 def new_intent() -> dict:
-    """exp: 스톱, temp · tint: 버튼 횟수, sat: log2 배수."""
-    return {"exp": 0.0, "temp": 0.0, "tint": 0.0, "sat": 0.0}
+    """exp: 스톱, temp · tint: 버튼 횟수, sat · con: log2 배수."""
+    return {"exp": 0.0, "temp": 0.0, "tint": 0.0, "sat": 0.0, "con": 0.0}
 
 
 def _slug(s: str) -> str:

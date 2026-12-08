@@ -41,6 +41,7 @@
       <button class="icon-btn" id="btn-settings" title="설정" aria-label="설정" aria-haspopup="dialog"><svg><use href="#i-sliders"/></svg></button>
       <button class="icon-btn" id="btn-help" title="단축키 (?)" aria-label="단축키"><svg><use href="#i-key"/></svg></button>
       <button class="apply-btn" id="btn-apply" hidden>Resolve 에 적용</button>
+      <button class="sync-btn" id="btn-sync" title="ShotBalance 의 값을 Resolve 에 다시 씁니다 (고른 컷, 없으면 다른 컷 전부)"><span class="sync-dot"></span><span id="sync-label">동기화됨</span></button>
       <button class="primary" id="btn-match">
         <span class="ring" aria-hidden="true"></span>
         <span class="primary-label" id="match-label">자동 매칭</span>
@@ -178,6 +179,20 @@
           <button class="wb-half hm" data-tint="0.5" title="마젠타 쪽으로 (절반)"><i></i>마젠타</button>
         </div>
         <div class="wb-note" id="wb-note"></div>
+      </section>
+
+      <section class="m-sat" id="m-con">
+        <div class="m-sub">
+          <span>대비 <small class="m-hint">피벗 0.336 (18% 그레이)</small></span>
+          <span class="sat-val num" id="con-val">100%</span>
+        </div>
+        <div class="steps steps-sm steps-4">
+          <button class="step" id="con-down" title="대비 5% 낮추기"><svg><use href="#i-minus"/></svg><span>5%</span></button>
+          <button class="step" id="con-down-h" title="대비 2.5% 낮추기"><svg><use href="#i-minus"/></svg><span>2.5%</span></button>
+          <button class="step" id="con-up-h" title="대비 2.5% 올리기"><svg><use href="#i-plus"/></svg><span>2.5%</span></button>
+          <button class="step" id="con-up" title="대비 5% 올리기"><svg><use href="#i-plus"/></svg><span>5%</span></button>
+        </div>
+        <div class="wb-note" id="con-note"></div>
       </section>
 
       <section class="m-sat" id="m-sat">

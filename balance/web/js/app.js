@@ -116,6 +116,19 @@ function renderBar() {
   $("#btn-undo").disabled = !st.can_undo || !!st.job;
   $("#btn-redo").disabled = !st.can_redo || !!st.job;
   $("#btn-rescan").disabled = !c.project;
+  {
+    // Resolve 와 동기화: 값이 다르면 '동기화 하기'
+    const keys = selKeys(), pool = keys.length ? st.cuts.filter((x) => keys.includes(x.key)) : st.cuts;
+    const off = pool.filter((x) => x.sync && x.sync !== "ok");
+    const sb = $("#btn-sync");
+    sb.hidden = !c.project;
+    sb.classList.toggle("is-off", off.length > 0);
+    $("#sync-label").textContent = off.length ? `동기화 하기 · ${new Set(off.map((x) => x.key)).size}` : (keys.length ? "고른 컷 동기화됨" : "동기화됨");
+    sb.title = off.length
+      ? `Resolve 와 다른 컷 ${new Set(off.map((x) => x.key)).size}개: ${off.filter((x) => x.sync === "pending").length}컷은 아직 쓰지 않은 값, ${off.filter((x) => x.sync === "drift").length}컷은 Resolve 의 노드가 다름 (${[...new Set(off.flatMap((x) => x.drift || []))].join(" · ")}). 누르면 ShotBalance 의 값으로 맞춥니다`
+      : "Resolve 와 같습니다. 누르면 다시 확인합니다 (노출 값은 Resolve 에서 읽을 수 없어 ShotBalance 가 마지막으로 쓴 값과 견줍니다)";
+    sb.disabled = !!st.job;
+  }
   for (const [id, has, on] of [["#tg-nr", "has_nr", "nr_on"], ["#tg-grain", "has_grain", "grain_on"]]) {
     const b = $(id), keys = selKeys();
     const pool = st.cuts.filter((x) => x[has] && (!keys.length || keys.includes(x.key)));
@@ -370,6 +383,8 @@ function renderGrid() {
       const bad = c.qc.some((i) => i.level === "error");
       tags.push(["i-target", bad ? "t-err" : "t-warn", "검수: " + c.qc.map((i) => i.text).join(" / ")]);
     }
+    if (c.sync === "drift") tags.push(["i-unlink", "t-warn", `Resolve 의 ${(c.drift || []).join(" · ")} 노드가 ShotBalance 와 다릅니다. 우클릭 → 이 컷 동기화`]);
+    else if (c.sync === "pending" && !ui.st.settings.auto_apply) tags.push(["i-unlink", "", "아직 Resolve 에 쓰지 않은 값"]);
     if (c.locked) tags.push(["i-lock", "", "잠금"]);
     if (c.kind && F.KIND_ICON[c.kind]) tags.push([F.KIND_ICON[c.kind], "", F.KIND_LABEL[c.kind]]);
     if (c.fade && (c.fade.in || c.fade.out)) tags.push(["i-ramp", "", c.fade.in && c.fade.out ? "페이드 인 · 아웃" : c.fade.in ? "페이드 인" : "페이드 아웃"]);
@@ -745,6 +760,18 @@ function renderMeter() {
     ss.disabled = !hasSat || one.excluded || one.locked || !st.settings.sat_enabled || !one.total.use_exp;
   }
   $("#sat-down").disabled = $("#sat-up").disabled = $("#sat-down-h").disabled = $("#sat-up-h").disabled = allLocked;
+  {
+    // 대비: EXPOSURE 다음, 채도 앞 (MATCH 노드의 LUT 안에서 대비 → 채도)
+    let cv = 1, cMixed = false;
+    if (groupMode) cv = Math.pow(2, (g.intent && g.intent.con) || 0);
+    else { const vs = cuts.map((c) => c.total.con || 1); cv = vs[0]; cMixed = Math.max(...vs) - Math.min(...vs) > 0.004; }
+    $("#con-val").textContent = cMixed ? "여러 값" : groupMode ? F.percent(cv, true) : F.percent(cv);
+    $("#con-val").classList.toggle("is-zero", !cMixed && Math.abs(cv - 1) < 0.004);
+    ["#con-down", "#con-up", "#con-down-h", "#con-up-h"].forEach((id) => { $(id).disabled = allLocked; });
+    let cn = groupMode ? "그룹 전체에 더하는 값" : "18% 그레이는 그대로, 밝기만 벌리거나 모읍니다. 채도는 변하지 않습니다";
+    if (one && !one.match_node && Math.abs((one.total.con || 1) - 1) > 0.004) cn = `<span class="is-warn">${F.esc(st.settings.match_label)} 노드가 없어 대비는 Resolve 에 쓰지 못합니다</span>`;
+    $("#con-note").innerHTML = cn;
+  }
   $$(".wb-half").forEach((b) => { b.disabled = allLocked; });
   renderAdj();
   let sn = "";
@@ -1189,6 +1216,13 @@ function satNudge(dir, ev, half = false) {
   intent({ sat: dir * k * ui.st.steps.sat });
 }
 
+function conNudge(dir, half) {
+  const b = $(dir > 0 ? (half ? "#con-up-h" : "#con-up") : (half ? "#con-down-h" : "#con-down"));
+  if (b.disabled || mode() === "none") return;
+  flash(b, "is-down", 130);
+  intent({ con: dir * (half ? 0.5 : 1) * ui.st.steps.sat });             // 5% · 2.5% (채도와 같은 단위: log2(1.05))
+}
+
 function nudge(dir, ev) {
   const b = $(dir > 0 ? "#step-up" : "#step-down");
   if (b.disabled || mode() === "none") return;
@@ -1412,6 +1446,7 @@ function cutMenu(x, y) {
     ["lock", cuts.every((c) => c.locked) ? "잠금 풀기" : "잠금", "L", !cuts.length],
     ["exclude", cuts.every((c) => c.excluded) ? "매칭에 다시 넣기" : "매칭에서 제외", "X", !cuts.length],
     null,
+    ["sync", cuts.length > 1 ? `고른 ${cuts.length}컷 동기화` : (cuts[0] && cuts[0].sync !== "ok" ? "이 컷 동기화 (Resolve 와 다름)" : "이 컷 동기화"), "", !cuts.length],
     ["reset", cuts.length > 1 ? `고른 ${cuts.length}컷 초기화…` : "이 컷 초기화…", "", !cuts.length],
   ];
   const m = h("div", "ctx-menu", items.map((it) => it ? `<button data-cm="${it[0]}"${it[3] ? " disabled" : ""}><span>${it[1]}</span><kbd>${it[2]}</kbd></button>` : "<hr>").join(""));
@@ -1430,6 +1465,7 @@ function cutMenu(x, y) {
     else if (d === "lock") toggleFlag("locked");
     else if (d === "exclude") toggleFlag("excluded");
     else if (d === "reset") openPop($("#btn-settings"), resetPop(false), "reset");
+    else if (d === "sync") act("resolve/sync", { keys: selKeys() });
   });
 }
 function closeMenu() { if (ui.menu) { ui.menu.remove(); ui.menu = null; } }
@@ -1582,6 +1618,17 @@ function wire() {
   $("#btn-undo").addEventListener("click", () => act("undo"));
   $("#btn-redo").addEventListener("click", () => act("redo"));
   $("#btn-rescan").addEventListener("click", () => { act("rescan"); toast("타임라인을 다시 읽습니다"); });
+  $("#btn-sync").addEventListener("click", () => {
+    const keys = selKeys(), pool = keys.length ? ui.st.cuts.filter((x) => keys.includes(x.key)) : ui.st.cuts;
+    if (pool.some((x) => x.sync !== "ok")) act("resolve/sync", { keys: keys.length ? keys : null });
+    else { act("resolve/check", { keys: keys.length ? keys : null }); toast("Resolve 의 노드를 다시 확인합니다"); }
+  });
+  // 창으로 돌아올 때 Resolve 에서 바뀐 것이 있는지 확인한다 (10초에 한 번까지)
+  window.addEventListener("focus", () => {
+    if (!ui.st || !ui.st.conn.project || ui.st.job || Date.now() - (ui.syncAt || 0) < 10000) return;
+    ui.syncAt = Date.now();
+    act("resolve/check", {});
+  });
   $("#btn-qc").addEventListener("click", (e) => openPop(e.currentTarget, qcPop(), "qc"));
   $("#seg-src").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
@@ -1670,6 +1717,10 @@ function wire() {
   hold($("#sat-up"), (e) => satNudge(1, e));
   hold($("#sat-down"), (e) => satNudge(-1, e));
   hold($("#sat-up-h"), (e) => satNudge(1, e, true));
+  hold($("#con-up"), () => conNudge(1, false));
+  hold($("#con-down"), () => conNudge(-1, false));
+  hold($("#con-up-h"), () => conNudge(1, true));
+  hold($("#con-down-h"), () => conNudge(-1, true));
   hold($("#sat-down-h"), (e) => satNudge(-1, e, true));
   $$(".wb-half").forEach((b) => hold(b, () => intent(b.dataset.temp ? { temp: +b.dataset.temp } : { tint: +b.dataset.tint })));
   // 헤더의 NR · Grain: 고른 컷(없으면 전체)에서 켜져 있는 것이 하나라도 있으면 끄고, 아니면 켠다

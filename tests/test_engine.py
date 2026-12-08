@@ -1077,3 +1077,71 @@ def test_trim_black_for_a_whole_group(eng):
     eng.undo()
     assert all(eng.store.cuts[k].get("trim") is None for k in keys)
     wait(lambda: all(tl(i) == "" for i in ids), 20)
+
+
+def test_sync_with_resolve(eng):
+    """Resolve 와 동기화: Resolve 에서 노드의 LUT 를 손으로 바꾸면 '다름', 동기화하면 ShotBalance 값으로 돌아간다.
+    값을 바로 쓰지 않는 설정이면 바꾼 컷은 '아직 쓰지 않음'."""
+    from balance.color import finlut
+    items = eng.session._items
+    s = eng.state()
+    a = next(c for c in s["cuts"] if c["has_trim"] and c["match_node"])
+    eng.check_sync()
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "ok", 20)
+    # Resolve 에서 손으로 TRIM 에 다른 LUT 를 걸었다
+    g = items[a["id"]].graph
+    k = g.labels.index("TRIM") + 1
+    eng.store.cut(a["key"])["trim"] = {"slope": 1.0, "offset": [0, 0, 0], "lut": finlut.norm({"lift": [-4, -4, -4], "enc": "d"})}
+    eng._sync_nodes([a["key"]], ["trim"])
+    wait(lambda: g.luts.get(k, "").startswith("ShotBalance/SB_fin_"), 20)
+    g.luts[k] = "Other/someone.cube"
+    eng.check_sync()
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "drift", 20)
+    assert "TRIM" in next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["drift"]
+    eng.sync([a["key"]])
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "ok", 20)
+    assert g.luts[k].startswith("ShotBalance/SB_fin_")
+    # 바로 쓰지 않는 설정: 값을 바꾸면 '아직 쓰지 않음', 전체 동기화로 써진다
+    eng.set_settings(auto_apply=False)
+    eng.store.cut(a["key"])["intent"]["exp"] = 0.33
+    eng._bump()
+    assert next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "pending"
+    eng.sync()
+    wait(lambda: next(c for c in eng.state()["cuts"] if c["id"] == a["id"])["sync"] == "ok", 20)
+    eng.store.cut(a["key"])["intent"]["exp"] = 0.0
+    eng.store.cut(a["key"])["trim"] = None
+    eng.set_settings(auto_apply=True)
+    eng.sync([a["key"]])
+
+
+def test_server_routes_have_unique_names():
+    """같은 이름의 동작이 두 번 있으면 뒤의 것이 앞의 것을 조용히 덮어쓴다 ('sync' 가 그랬다)."""
+    import ast
+    import pathlib
+    tree = ast.parse(pathlib.Path("balance/server.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict) and len(node.keys) > 10:
+            names = [k.value for k in node.keys if isinstance(k, ast.Constant)]
+            dup = {n for n in names if names.count(n) > 1}
+            assert not dup, dup
+
+
+def test_contrast_before_saturation_in_match(eng):
+    """대비: EXPOSURE 다음, 채도 앞 (MATCH LUT 안에서 대비 → 채도). 피벗은 DI 0.336 (18% 그레이), 채도는 변하지 않는다."""
+    from balance.color import lut
+    s = eng.state()
+    a = next(c for c in s["cuts"] if c["match_node"] and not c["locked"])
+    eng.intent("cut", [a["key"]], con=2 * eng.state()["steps"]["sat"], sat=eng.state()["steps"]["sat"])
+    t = eng.total(a["key"])
+    assert abs(t["con"] - 1.1025) < 1e-3 and abs(t["sat"] - 1.05) < 0.02
+    path = eng._lut(a["key"])
+    assert "_con110" in path and "_sat1" in path
+    it = eng.session._items[a["id"]]
+    wait(lambda: it.graph.luts.get(it.graph.labels.index("MATCH") + 1, "") == path, 20)
+    table = lut.build(1.0, 0.75, con=1.10)
+    grey = lut.apply_table(table, np.array([[0.336, 0.336, 0.336]]))[0]
+    assert np.allclose(grey, 0.336, atol=2e-3)                       # 18% 그레이는 그대로
+    c = lut.apply_table(table, np.array([[0.45, 0.40, 0.35]]))[0]
+    assert np.allclose(c - c.mean(), np.array([0.45, 0.40, 0.35]) - 0.40, atol=2e-3)   # 채널 차이(색)는 그대로
+    assert c.mean() > 0.40                                            # 그레이보다 밝은 곳은 더 밝게
+    eng.intent("cut", [a["key"]], reset=True)
