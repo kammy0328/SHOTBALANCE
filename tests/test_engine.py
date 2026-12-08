@@ -869,3 +869,80 @@ def test_nr_measured_on_graded_frames_and_paused_for_stills(eng):
         eng.set_nodes("nr", True)
     finally:
         MockProject.finish_look = False
+
+
+def test_shadow_detail_in_adj_before_the_look(eng):
+    """암부 디테일: 필름 에뮬레이션 룩(LOOK)이 블랙 근처를 뭉갤 때, LOOK 앞의 ADJ 노드에서 뭉치는 구간만 펼친다.
+    블랙 포인트와 미드톤 위는 그대로, LOOK · TRIM 은 다시 켜져 있다."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    MockProject.render_shots = True
+    MockProject.ofx_look = True
+    items = eng.session._items
+    try:
+        eng.shadow("run", strength="mid")
+        wait(lambda: eng.job is None and eng.last_shadow is not None, 300)
+        rows = eng.last_shadow["rows"]
+        fixed = [r for r in rows if r["status"] == "fixed"]
+        print("SHADOW", len(rows), len(fixed), [(r["index"], r.get("why"), r.get("detail_x") and round(r["detail_x"], 2),
+              r.get("crushed_before") and round(r["crushed_before"], 3), r.get("crushed_after") and round(r["crushed_after"], 3)) for r in rows])
+        assert len(fixed) >= 5
+        for r in fixed:
+            assert r["crushed_after"] < r["crushed_before"] or r["crushed_before"] < 0.01, r
+            assert abs(r["above_shift"]) < 0.006 and abs(r["black_after"] - r["black_before"]) < 0.01, r
+        # 합성 화면의 블랙에는 결이 없어 디테일 비율은 볼 수 없다 (실제 스틸에서는 약 1.3 · 1.6 · 2.0 배). 뭉친 넓이가 줄었는지 본다
+        heavy = [r for r in fixed if r["crushed_before"] > 0.05]
+        assert heavy and min(r["crushed_before"] - r["crushed_after"] for r in heavy) > 0 and max(r["crushed_before"] - r["crushed_after"] for r in heavy) > 0.05
+        for r in fixed:
+            g = items[r["id"]].graph
+            en = g.__dict__.get("enabled", {})
+            assert all(en.get(i + 1, True) for i, lb in enumerate(g.labels) if lb.lower() in ("look", "trim"))
+            assert g.luts[g.labels.index("ADJ") + 1].startswith("ShotBalance/SB_adj_")
+        s = eng.state()
+        assert sum(1 for c in s["cuts"] if c["adj"]) == len(fixed)
+        eng.shadow("reset")
+        wait(lambda: eng.job is None and not any(c["adj"] for c in eng.state()["cuts"]), 60)
+        assert all(items[r["id"]].graph.luts.get(items[r["id"]].graph.labels.index("ADJ") + 1, "") == "" for r in fixed)
+    finally:
+        MockProject.finish_look = False
+        MockProject.render_shots = False
+        MockProject.ofx_look = False
+
+
+def test_shadow_curve_keeps_black_and_mids():
+    """곡선 자체: 블랙 포인트 아래와 암부 끝 위는 그대로, 사이는 단조로 펼친다."""
+    from balance.color import shadow as sh
+    grid = np.linspace(0, 1, sh.N)
+    f = 0.033 + 1.49 * np.maximum(grid ** 0.6 - 0.15, 0) ** 2.08 + 1e-5 * grid
+    for s in sh.STRENGTH.values():
+        d, k = sh.design(f, 0.03, 0.30, s)
+        g = grid + d
+        assert np.all(np.diff(g) > 0) and abs(d[grid <= 0.03]).max() == 0 and abs(d[grid >= 0.30]).max() == 0
+        assert 1.0 < k <= sh.GAIN_MAX and d.max() > 0
+        assert np.max(np.diff(g) / np.diff(grid)) <= k + 1e-6
+    assert sh.crush(f, 0.03, 0.30) < 0.3
+    lin = 0.033 + 0.5 * grid
+    assert sh.design(lin, 0.03, 0.30, 0.6)[0].max() == 0          # 뭉치지 않은 곡선은 건드리지 않는다
+
+
+def test_manual_color_management_is_recognized(eng):
+    """수동 컬러 매니지먼트: 프로젝트가 RCM 이 아니고 IDT CST 노드가 있으면 알아내고, 입력 색공간은 카메라 메타데이터로."""
+    was = dict(eng.conn)
+    try:
+        eng.conn["rcm"] = False
+        labels = ["nr", "idt", "exposure", "match", "adj", "look", "trim", "grain"]
+        tools = [["neat video"], ["color space transform"], [], [], [], ["dehancer"], [], ["film grain"]]
+        cut = dict(key="x|1|2", labels=labels, tools=tools, node_index=3, resolve_space=None,
+                   meta={"Camera Manufacturer": "ARRI", "Camera Type": "ALEXA 35"})
+        m = eng._cm(cut)
+        assert m["manual"] and m["idt"] == 2 and m["odt"] == 6 and not m["exposure_before_idt"]
+        assert eng._space_for(cut) == ("logc4_awg4", "camera")
+        # 라벨이 없어도 도구로 안다. EXPOSURE 가 IDT 앞이면 알려 준다
+        cut2 = dict(cut, labels=["exposure", "node 2", "look", "grain"], tools=[[], ["color space transform"], ["filmconvert nitrate"], []], node_index=1)
+        m2 = eng._cm(cut2)
+        assert m2["manual"] and m2["idt"] == 2 and m2["odt"] == 3 and m2["exposure_before_idt"]
+        # RCM 프로젝트에서는 수동으로 보지 않는다
+        eng.conn["rcm"] = True
+        assert not eng._cm(cut)["manual"]
+    finally:
+        eng.conn.clear(); eng.conn.update(was)

@@ -156,6 +156,7 @@ function renderBar() {
       : job.kind === "finish" ? `스틸 재는 중 ${job.done}/${job.total}`
       : job.kind === "qc" ? `검수 중 ${job.done}/${job.total}`
       : job.kind === "thumbs" ? `Resolve 화면 받는 중 ${job.done}/${job.total}`
+      : job.kind === "shadow" ? `암부 곡선 재는 중 ${job.done}/${job.total}`
       : job.kind === "nr" ? `NR 판단용 노이즈 재는 중 ${job.done}/${job.total}`
       : job.kind === "grain" ? `노이즈 재는 중 ${job.done}/${job.total}`
       : job.kind === "suggest" ? `같은 세팅 찾는 중 ${job.done}/${job.total}`
@@ -246,6 +247,13 @@ function renderEmpty() {
     }
     if (st.lut_error) {
       rows.push(`${icon("i-warn")}<span>Resolve 의 <b>LUT 폴더</b>에 쓸 수 없어 채도 값을 적용하지 못했습니다. 폴더 쓰기 권한을 확인해 주세요.</span>`);
+    }
+    // 수동 컬러 매니지먼트 (IDT CST 노드) 를 알아냈을 때
+    const man = st.cuts.filter((x) => x.cm);
+    if (man.length) {
+      const c0 = man[0], cams = [...new Set(man.filter((x) => x.camera).map((x) => x.space_label))];
+      const before = man.filter((x) => x.cm.exposure_before_idt).length;
+      rows.push(`${icon("i-layers")}<span><b>수동 컬러 매니지먼트</b>로 인식했습니다 (${man.length}컷, IDT ${c0.cm.idt}번 노드${c0.cm.odt ? `, 출력 ${c0.cm.odt}번 노드` : ""}). 입력 색공간은 ${cams.length ? `카메라 메타데이터로 ${cams.join(" · ")}` : "파일 정보로 추정"}.${before ? ` <b>${F.esc(st.settings.node_label)} 노드가 IDT 앞에 있는 컷이 ${before}개</b> 있습니다: IDT 뒤로 옮겨 주세요.` : ""}</span>`);
     }
     const nomatch = st.cuts.filter((x) => !x.match_node && Math.abs(x.total.sat - 1) > 0.004).length;
     if (nomatch > 0) {
@@ -757,7 +765,7 @@ function renderMeter() {
     const sn = $("#space-note");
     const ref = one || cuts[0];
     if (one && one.space_warn) { sn.textContent = one.space_warn; sn.classList.add("is-warn"); }
-    else { sn.classList.remove("is-warn"); sn.textContent = spaces.size === 1 ? F.SPACE_SOURCE[ref.space_source] || "" : "컷마다 다릅니다"; }
+    else { sn.classList.remove("is-warn"); sn.textContent = spaces.size === 1 ? (F.SPACE_SOURCE[ref.space_source] || "") + (ref.space_source === "camera" && ref.camera ? ` (${ref.camera})` : "") : "컷마다 다릅니다"; }
     // Resolve 가 알려 준 값을 그대로 보여 준다 (인식하지 못했을 때 무엇이 왔는지 알 수 있게)
     const conn = ui.st.conn || {};
     sn.title = `Resolve 클립: ${ref.space_raw || "(없음)"}\nResolve 프로젝트 입력: ${conn.input_space || "(없음)"}\n색 관리: ${conn.science || "(없음)"}`;
@@ -906,6 +914,50 @@ function finishPop() {
     if (c) { c.checked ? opt.parts.add(c.dataset.part) : opt.parts.delete(c.dataset.part); return; }
     const i = e.target.closest("input[data-set]"); if (i) act("settings", { [i.dataset.set]: i.value });
   });
+  return p;
+}
+
+/* ────────────────────────────────────────────────────── 암부 디테일 */
+const SH_WHY = { no_look: "LOOK 노드가 없음", no_still: "스틸을 받지 못함", look_off_failed: "LOOK 을 끌 수 없음 (Resolve 19 이상)",
+  no_curve: "곡선을 잴 수 없음", no_shadow: "펼칠 암부가 없음", no_crush: "블랙이 뭉치지 않음", write_failed: "Resolve 에 LUT 가 걸리지 않음", moved_mids: "미드톤이 움직여 걸지 않음 (노드 순서 확인)" };
+function shadowPop() {
+  const st = ui.st, s = st.settings, r0 = st.shadow;
+  const opt = ui.sh || (ui.sh = { strength: "mid", top: 0.30 });
+  const n = st.cuts.filter((c) => c.has_adj).length, wrote = st.cuts.filter((c) => c.adj).length, sel = selKeys().length;
+  const pc = (v) => v == null ? "–" : (v * 100).toFixed(0) + "%";
+  const rows = r0 ? r0.rows.slice().sort((a, b) => a.index - b.index).map((r) => `<tr class="fin-${r.status === "fixed" ? "fixed" : "skip"}"><td>${F.pad2(r.index)}</td>
+    <td>${r.status === "fixed" ? `${pc(r.crushed_before)} → ${pc(r.crushed_after)}` : "–"}</td>
+    <td>${r.detail_x ? "×" + r.detail_x.toFixed(2) : "–"}</td>
+    <td>${r.status === "fixed" ? (r.above_shift * 100).toFixed(1) : "–"}</td>
+    <td>${r.status === "fixed" ? "펼침 ×" + r.k.toFixed(1) : (SH_WHY[r.why] || "")}</td></tr>`).join("") : "";
+  const p = h("div", "pop is-wide is-sug is-fin", `<h3>암부 디테일 (ADJ)</h3>
+    <p class="pop-text">필름 에뮬레이션 OFX 처럼 블랙 근처를 눌러 뭉개는 룩 앞에서, 뭉치는 구간만 미리 펼칩니다. 컷마다 같은 프레임을 <b>${F.esc(s.look_label)}</b> 을 끈 채로 한 장, 켠 채로 한 장 뽑아 룩의 곡선을 재고, 블랙 포인트와 아래에서 고른 밝기 위(미드톤 · 하이라이트 · 대비)는 그대로 둔 채 그 사이만 펼치는 LUT 를 <b>${F.esc(s.adj_label)}</b> 노드에 겁니다. 건 뒤에 한 장 더 뽑아 확인합니다. 컷당 스틸 3장.</p>
+    <div class="pop-row"><span>노드<small>순서: NR → IDT → EXPOSURE → MATCH → <b>${F.esc(s.adj_label)}</b> → <b>${F.esc(s.look_label)}</b> → (TRIM) → Grain. ${n}컷에 ${F.esc(s.adj_label)} 있음${wrote ? `, ${wrote}컷에 걸려 있음` : ""}</small></span>
+      <span class="pair"><input type="text" data-set="adj_label" value="${F.esc(s.adj_label)}" maxlength="40" spellcheck="false" style="width:64px"><input type="text" data-set="look_label" value="${F.esc(s.look_label)}" maxlength="40" spellcheck="false" style="width:64px"></span></div>
+    <div class="pop-row"><span>세기<small>세게 할수록 뭉친 곳의 결이 살아나지만 노이즈도 함께 보입니다. NR 을 먼저 정하세요</small></span>
+      <div class="seg" id="sh-strength">${[["low", "약하게"], ["mid", "보통"], ["high", "세게"]].map(([v, t]) => `<button data-v="${v}" class="${opt.strength === v ? "is-on" : ""}">${t}</button>`).join("")}</div></div>
+    <div class="pop-row"><span>어디까지 펼칠까<small>화면 밝기 이 위는 그대로 둡니다. 넓을수록 위쪽 암부를 조금 더 모아 깊은 곳을 펼칩니다</small></span>
+      <div class="seg" id="sh-top">${[[0.2, "깊은 암부만"], [0.3, "암부"], [0.4, "넓게"]].map(([v, t]) => `<button data-v="${v}" class="${opt.top === v ? "is-on" : ""}">${t}</button>`).join("")}</div></div>
+    <div class="people-actions" style="padding:4px 12px 10px">
+      <button class="btn is-solid" data-sh="run"${n ? "" : " disabled"}>${sel ? `고른 ${sel}컷에 걸기` : "재고 걸기"}</button>
+      <button class="tiny-btn" data-sh="reset"${wrote ? "" : " disabled"}>${sel ? `고른 ${sel}컷의 ` : ""}${F.esc(s.adj_label)} 암부 LUT 떼기</button>
+    </div>
+    <p class="pop-text" style="padding-top:0">마지막 다듬기(TRIM) 를 쓴다면 암부 디테일을 먼저 하고 다듬기를 하세요.</p>
+    ${rows ? `<div class="pop-sep"></div><div class="fin-table"><table><thead><tr><th>컷</th><th>뭉친 넓이</th><th>암부 디테일</th><th>미드톤 변화 %</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`);
+  p.addEventListener("click", (e) => {
+    const sg = e.target.closest("#sh-strength button, #sh-top button");
+    if (sg) {
+      if (sg.parentElement.id === "sh-strength") opt.strength = sg.dataset.v; else opt.top = Number(sg.dataset.v);
+      [...sg.parentElement.children].forEach((b) => b.classList.toggle("is-on", b === sg));
+      return;
+    }
+    const b = e.target.closest("[data-sh]"); if (!b || b.disabled) return;
+    const keys = selKeys();
+    closePop();
+    act("shadow", { action: b.dataset.sh, keys: keys.length ? keys : null, strength: opt.strength, top: opt.top });
+    if (b.dataset.sh === "run") toast(`컷마다 ${s.look_label} 을 잠깐 끄고 켜며 스틸을 뽑습니다. 끝날 때까지 Resolve 를 건드리지 마세요`);
+  });
+  p.addEventListener("change", (e) => { const i = e.target.closest("input[data-set]"); if (i) act("settings", { [i.dataset.set]: i.value }); });
   return p;
 }
 
@@ -1199,6 +1251,7 @@ function settingsPop() {
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
     <button class="pop-item" data-do="finish" title="그레이딩을 끝낸 뒤, 컷마다 조금씩 다른 블랙 · 화이트 레벨을 TRIM 노드로 맞춥니다">${icon("i-ring")}마지막 다듬기 (블랙 · 화이트)</button>
+    <button class="pop-item" data-do="shadow" title="필름 룩(LOOK) 이 뭉개는 블랙 근처를 ADJ 노드에서 미리 펼칩니다">${icon("i-wave")}암부 디테일 (ADJ)</button>
     <button class="pop-item" data-do="nodes">${icon("i-layers")}NR · Grain 노드 켜기/끄기</button>
     <button class="pop-item" data-do="import-groups">${icon("i-plus")}Resolve 의 그룹 가져오기</button>
     <button class="pop-item" data-do="export-groups" title="ShotBalance 에서 만든 그룹을 같은 이름의 Resolve 컬러 그룹으로 만듭니다 (Resolve 19 이상)">${icon("i-plus")}그룹을 Resolve 컬러 그룹으로 내보내기</button>
@@ -1370,6 +1423,7 @@ function wire() {
     else if (d === "export-groups") { closePop(); act("group/export"); }
     else if (d === "finish") { openPop($("#btn-settings"), finishPop(), "finish"); }
     else if (d === "nodes") { openPop($("#btn-settings"), nodesPop(), "nodes"); }
+    else if (d === "shadow") { openPop($("#btn-settings"), shadowPop(), "shadow"); }
     else if (d === "rewrite") { closePop(); act("apply", { force: true }); }
     else if (d === "check") { closePop(); const ks = selKeys(); if (ks.length === 1) act("check", { key: ks[0] }); else toast("점검할 컷을 하나만 고르세요"); }
     else if (d === "timelines") openPop($("#btn-settings"), timelinesPop(), "timelines");

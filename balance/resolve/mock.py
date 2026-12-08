@@ -233,6 +233,7 @@ class MockProject:
     finish_look = os.environ.get("BALANCE_DEMO_LOOK") == "1"      # 데모에서 마지막 다듬기를 눈으로 볼 때
     render_shots = os.environ.get("BALANCE_DEMO_LOOK") == "1"     # 스틸에 실제 컷의 프레임을 그린다
     trim_display = False                                          # TRIM 노드가 출력 변환 뒤에 있는 구성
+    ofx_look = False                                              # LOOK 노드가 필름 에뮬레이션 OFX 처럼 출력 변환까지 하는 구성
 
     def ExportCurrentFrameAsStill(self, path):
         """재생헤드 프레임을 그려 내보낸다. 노드 순서: EXPOSURE(리니어 게인) → 룩 → TRIM(CDL, LUT) → 출력 변환 → 그레인.
@@ -291,6 +292,28 @@ class MockProject:
             con = (1.0, 0.88, 1.12, 1.0)[(seed // 3) % 4]                      # 컷마다 다른 미드톤 대비
             code = 0.45 + (code - 0.45) * con
             code = code * crush + lift + cast
+        enabled_ = getattr(graph, "enabled", None) or {}
+        on = lambda name: name in labels and enabled_.get(labels.index(name) + 1, True)      # noqa: E731
+        if self.ofx_look:
+            adj = graph.luts.get(labels.index("adj") + 1, "") if "adj" in labels else ""
+            if adj and self.lut_root is not None:
+                code = _apply_cube(os.path.join(str(self.lut_root), adj), np.clip(code, 0, 1))
+            if on("look"):
+                # 필름 에뮬레이션: 바닥(화면 3.3%)이 평평하게 눌리고 위로 갈수록 가팔라진다 (사용자의 OFX 를 재서 흉내 냄)
+                lin = np.maximum(2.0 ** ((code - 0.5327) / 0.0754) - 0.0075, 0)
+                base = np.clip(lin / (lin + 0.6) * 1.6, 0, 1.6) ** (1 / 2.4)
+                img = 0.033 + 1.49 * np.maximum(base - 0.15, 0) ** 2.08
+            else:
+                img = code                                              # LOOK 을 끄면 로그가 그대로 나온다
+            lut_t = graph.luts.get(labels.index("trim") + 1, "") if "trim" in labels else ""
+            if on("trim") and lut_t and self.lut_root is not None:
+                img = _apply_cube(os.path.join(str(self.lut_root), lut_t), np.clip(img, 0, 1))
+            if look:
+                var = (0.002 + (seed % 4) * 0.002) ** 2
+                rng = np.random.default_rng(seed * 100003 + frame)
+                img = img + rng.normal(0.0, np.sqrt(var), img.shape[:2])[..., None]
+            out = (np.clip(img, 0, 1)[:, :, ::-1] * 65535 + 0.5).astype(np.uint16)
+            return bool(cv2.imencode(os.path.splitext(str(path))[1] or ".png", out)[1].tofile(str(path)) is None)
         lut_path = graph.luts.get(labels.index("trim") + 1, "") if "trim" in labels else ""
         cube = os.path.join(str(self.lut_root), lut_path) if lut_path and self.lut_root is not None else None
         if not self.trim_display:
@@ -382,7 +405,7 @@ def demo_resolve(lut_root=None) -> MockResolve:
     for n, k in enumerate(EDIT_ORDER):
         shot, gname, _isref, dur = DEMO[k]
         grp = groups.setdefault(gname, MockColorGroup(gname)) if gname else None
-        labels = ["NR", "EXPOSURE", "MATCH", "LOOK", "TRIM", "Grain"]
+        labels = ["NR", "EXPOSURE", "MATCH", "ADJ", "LOOK", "TRIM", "Grain"]
         if shot.name == "A007C006_241105_R1AB":
             labels = ["MATCH", "LOOK", "Grain"]
         elif shot.name == "C001C002_241104_A35X":

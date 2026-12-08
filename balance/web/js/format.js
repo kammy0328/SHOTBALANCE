@@ -111,6 +111,7 @@ export const KIND_LABEL = { flicker: "플리커", strobe: "스트로브", wave: 
 export const SPACE_SOURCE = {
   resolve: "Resolve 에 지정된 값",
   guess: "파일 정보로 추정",
+  camera: "카메라 메타데이터로 인식 (수동 CST)",
   default: "프로젝트 기본값",
   user: "직접 지정",
 };

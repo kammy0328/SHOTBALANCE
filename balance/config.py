@@ -83,6 +83,8 @@ DEFAULT_SETTINGS = {
     "sat_enabled": True,               # 채도 매칭 사용 (MATCH 노드의 LUT)
     "trim_space": "auto",
     "nr_off_stills": True,             # 스틸을 뽑는 동안 NR 노드를 잠깐 끈다 (Neat Video 렌더를 기다리지 않게)              # TRIM 노드의 위치: auto · display(출력 변환 뒤) · log(타임라인 색공간)
+    "adj_label": "ADJ",                # 암부 디테일 LUT 를 걸 노드 (LOOK 바로 앞)
+    "look_label": "LOOK",              # 필름 에뮬레이션 OFX 같은 룩 노드 (이 이름으로 시작)
     "trim_label": "TRIM",              # 마지막 다듬기(블랙 · 화이트) 값을 쓸 노드의 라벨. Grain 바로 앞에 둔다
     "nr_label": "NR",                  # 노이즈 리덕션 노드의 라벨 (일괄 켜기/끄기)
     "grain_label": "GRAIN",            # 그레인 노드의 라벨

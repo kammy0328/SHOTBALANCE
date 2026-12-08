@@ -122,5 +122,38 @@ def from_resolve_name(name: str | None) -> str | None:
     return None
 
 
+# 카메라 메타데이터 (Resolve 의 클립 메타데이터 'Camera Type' · 'Camera Manufacturer' · 'Gamma Notes') → 이 카메라가 보통 찍는 로그.
+# 앞에서부터 처음 맞는 것. 감마 메모가 있으면 그것을 먼저 본다 (from_resolve_name).
+_CAMERAS = [
+    (("alexa35",), "logc4_awg4"), (("alexa265",), "logc4_awg4"),
+    (("alexa",), "logc3_awg3"), (("amira",), "logc3_awg3"),
+    (("venice",), "slog3_sgamut3cine"), (("burano",), "slog3_sgamut3cine"), (("fx3",), "slog3_sgamut3cine"),
+    (("fx6",), "slog3_sgamut3cine"), (("fx9",), "slog3_sgamut3cine"), (("fx30",), "slog3_sgamut3cine"),
+    (("ilme",), "slog3_sgamut3cine"), (("sony",), "slog3_sgamut3cine"),
+    (("panasonic",), "vlog_vgamut"), (("lumix",), "vlog_vgamut"), (("varicam",), "vlog_vgamut"),
+    (("canon",), "clog3_cgamut"), (("eosr",), "clog3_cgamut"),
+    (("red",), "log3g10_rwg"), (("komodo",), "log3g10_rwg"), (("raptor",), "log3g10_rwg"), (("vraptor",), "log3g10_rwg"),
+    (("blackmagic",), "bmdfilm5_bwg"), (("ursa",), "bmdfilm5_bwg"), (("pocket",), "bmdfilm5_bwg"),
+    (("fujifilm",), "flog2_fgamut"), (("iphone",), "applelog_rec2020"),
+]
+
+
+def from_camera(meta: dict | None) -> tuple[str | None, str]:
+    """클립 메타데이터로 입력 색공간을 어림한다. (id, 근거). 모르면 (None, "")."""
+    if not meta:
+        return None, ""
+    for k in ("Gamma Notes", "Color Space Notes", "Gamma", "Colour Space Notes"):
+        sid = from_resolve_name(str(meta.get(k, "") or ""))
+        if sid:
+            return sid, f"{k}: {meta.get(k)}"
+    cam = _norm(" ".join(str(meta.get(k, "") or "") for k in ("Camera Type", "Camera Manufacturer", "Camera Model")))
+    if not cam:
+        return None, ""
+    for must, sid in _CAMERAS:
+        if all(m in cam for m in must):
+            return sid, "카메라: " + " ".join(str(meta.get(k, "") or "") for k in ("Camera Manufacturer", "Camera Type")).strip()
+    return None, ""
+
+
 def options() -> list[dict]:
     return [{"id": s.id, "label": s.label, "kind": s.kind} for s in SPACES.values()]
