@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import ExitStack, contextmanager
 import json
 import os
 import queue
@@ -531,6 +532,91 @@ class Engine:
 
         self.rworker.submit(run)
 
+    # ========================================================= NR 노드
+    def _nr_index(self, cut: dict) -> list[int]:
+        """라벨이 NR 라벨로 시작하는 노드 번호 (NR, NR 2, nr_neat …)."""
+        want = self.store.settings["nr_label"].strip().lower()
+        return [i + 1 for i, lb in enumerate(cut.get("labels") or []) if lb.startswith(want)]
+
+    def _nr_state(self, key: str) -> bool:
+        """ShotBalance 가 마지막으로 정한 NR 상태. 정한 적이 없으면 켜져 있다고 본다 (Resolve 의 노드는 기본으로 켜져 있다).
+        Resolve API 에는 노드가 켜져 있는지 읽는 함수가 없다."""
+        v = self.store.cuts.get(key, {}).get("nr")
+        return True if v is None else bool(v)
+
+    @contextmanager
+    def _nr_paused(self, cut: dict, force: bool = False):
+        """스틸을 뽑는 동안 NR 노드를 잠깐 끈다 (Neat Video 는 프레임마다 렌더가 오래 걸린다). 끝나면 원래대로."""
+        idx = self._nr_index(cut) if (force or self.store.settings.get("nr_off_stills", True)) else []
+        if not idx or not self._nr_state(cut["key"]):
+            yield
+            return
+        for i in idx:
+            self.session.set_node_enabled(cut["id"], i, False)
+        try:
+            yield
+        finally:
+            for i in idx:
+                self.session.set_node_enabled(cut["id"], i, True)
+
+    def _noise_at(self, cut: dict, tmp: Path, wait: float) -> float | None:
+        """컷 가운데의 이어진 두 프레임을 스틸로 뽑아 노이즈 (화면 신호의 표준편차)."""
+        from .resolve import finish as fin
+        out = []
+        for tag, off in (("n0", 0), ("n1", 1)):
+            if not self.session.goto_frame(cut["id"], off):
+                return None
+            _, p = self._shoot(tmp, tag, wait)
+            if p is None:
+                return None
+            out.append(p)
+        return fin.noise(*out)
+
+    def nr_measure(self, keys=None) -> None:
+        """NR 을 켤지 정하려고 그레이딩된 화면의 노이즈를 잰다 (NR 은 끈 채로, 컷당 스틸 2장).
+        원본에서 잰 노이즈와 달리 섀도를 들어 올리거나 대비를 세워 커진 노이즈까지 잡힌다."""
+        with self.lock:
+            if self.session is None or self.store is None or self.job is not None:
+                if self.job is not None and self.store is not None:
+                    self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
+                return
+            cuts = [c for c in self.cuts if self._nr_index(c) and (keys is None or c["key"] in keys)]
+            if not cuts:
+                self._toast(f"라벨이 {self.store.settings['nr_label']} (으)로 시작하는 노드가 있는 컷이 없습니다", "warn")
+                return
+            self.job = {"kind": "nr", "total": len(cuts), "done": 0, "active": [], "cancel": False, "groups": [], "started": time.time()}
+        self._bump(save=False)
+        wait = 0.0 if self.conn.get("demo") else 0.5
+        tmp = self.cache / "nr"
+        tmp.mkdir(parents=True, exist_ok=True)
+
+        def run():
+            n = 0
+            try:
+                self.session.open_color_page()
+                for c in cuts:
+                    if self.job["cancel"]:
+                        return
+                    with self._nr_paused(c, force=True):
+                        nz = self._noise_at(c, tmp, wait)
+                    if nz is None and n == 0 and c is cuts[0]:
+                        raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지 확인하세요")
+                    if nz is not None:
+                        with self.lock:
+                            self.store.cuts[c["key"]]["gnoise"] = float(nz)
+                        n += 1
+                    self.job["done"] += 1
+                    self._bump(save=False)
+                self._toast(f"NR 을 끈 그레이딩 화면에서 {n}컷의 노이즈를 쟀습니다. 기준을 정해 적용하세요", "ok")
+            except Exception as e:  # noqa: BLE001
+                self._toast(f"노이즈를 재지 못했습니다: {e}", "error")
+            finally:
+                with self.lock:
+                    self.job = None
+                self._bump()
+
+        self.rworker.submit(run)
+
     # ========================================================= 마지막 다듬기
     @staticmethod
     def _trim_state(t) -> dict:
@@ -702,6 +788,8 @@ class Engine:
                         for c in cuts[:8]:
                             if not go(c):
                                 continue
+                            nrp = ExitStack()
+                            nrp.enter_context(self._nr_paused(c))
                             st = self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))
                             self.session.write_cdl(c["id"], label, (st["slope"],) * 3, tuple(st["offset"]))
                             self.session.write_lut(c["id"], label, "")
@@ -711,6 +799,7 @@ class Engine:
                                 b, _ = self._shoot(tmp, "e1", wait)
                             finally:                       # 프로브 LUT 를 건 채로 두지 않는다 (파일은 곧 지운다)
                                 self.session.write_lut(c["id"], label, luts.ensure_finish(self.lut_root, st["lut"]))
+                                nrp.close()
                             got = fin.detect(a, b)
                             if got:
                                 enc_box["enc"] = got
@@ -734,7 +823,8 @@ class Engine:
                         with self.lock:                     # 예전 CDL 값을 지운 것을 기록 (맞추지 않고 넘어가도)
                             self.store.cuts[c["key"]]["trim"] = None if finlut.is_identity(st_now["lut"]) else st_now
                     write(c, st_now)
-                    lv = shoot()
+                    with self._nr_paused(c):
+                        lv = shoot()
                     if lv is None and not rows and c is cuts[0]:
                         raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지, 뷰어에 그림이 보이는지 확인하세요")
                     if lv is not None:
@@ -766,6 +856,8 @@ class Engine:
                         continue
                     st, now = {**st0, "lut": dict(st0["lut"])}, r
                     go(c)
+                    nrp = ExitStack()
+                    nrp.enter_context(self._nr_paused(c))
                     try:
                         # 2-1) 하이라이트 롤오프: 기준보다 밝은 화이트를 미드톤은 그대로 두고 내린다
                         if goal["rolloff"] is not None:
@@ -879,6 +971,8 @@ class Engine:
                     except Exception:
                         write(c, st0)                          # 시험 값은 남기지 않는다
                         raise
+                    finally:
+                        nrp.close()
                     if not r["did"]:
                         write(c, st0)
                         r["status"] = "skip"
@@ -940,6 +1034,7 @@ class Engine:
         def run():
             from .resolve import finish as fin
             rows = []
+            nrp = ExitStack()                              # 오류가 나도 NR 을 끈 채로 두지 않는다
             try:
                 self.session.open_color_page()
                 for c in cuts:
@@ -947,6 +1042,7 @@ class Engine:
                         return
                     got = {}
                     entry = self.store.analysis.get(c["key"]) or {}
+                    nrp.enter_context(self._nr_paused(c))
                     for tag, pos, src in (("head", qcm.EDGE_IN, "thumb_h"), ("tail", -1 - qcm.EDGE_IN, "thumb_t")):
                         if self.session.goto_pos(c["id"], pos):
                             rgb, _ = self._shoot(tmp, tag, wait)
@@ -957,6 +1053,7 @@ class Engine:
                                 sc = fin.src_con(fin.load(sp)) if sp is not None else None
                                 m["gcon"] = (m["con"] / sc) if sc else None
                                 got[tag] = m
+                    nrp.close()
                     if not got and not rows and c is cuts[0]:
                         raise RuntimeError("Resolve 가 스틸을 내보내지 않습니다. 컬러 페이지가 열려 있는지 확인하세요")
                     if got:
@@ -970,6 +1067,7 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 self._toast(f"검수를 끝내지 못했습니다: {e}", "error")
             finally:
+                nrp.close()
                 with self.lock:
                     self.job = None
                 self._bump()
@@ -1201,6 +1299,11 @@ class Engine:
 
         def run():
             done, missing = self.session.set_nodes_enabled(label, enabled, ids)
+            if which == "nr" and done:
+                with self.lock:
+                    for c in self.cuts:
+                        if (ids is None or c["id"] in ids) and self._nr_index(c):
+                            self.store.cuts[c["key"]]["nr"] = bool(enabled)
             word = "켰습니다" if enabled else "껐습니다"
             if not done:
                 self._toast(f"라벨이 {label} 인 노드를 찾지 못했습니다. 설정에서 라벨을 확인하세요 (Resolve 19 이상 필요)", "warn")
@@ -1209,23 +1312,32 @@ class Engine:
 
         self.rworker.submit(run)
 
-    def auto_nr(self, threshold: float) -> None:
-        """측정한 노이즈가 threshold 이상인 컷만 NR 노드를 켜고 나머지는 끈다 (분석된 컷만)."""
+    def auto_nr(self, threshold: float, basis: str = "source") -> None:
+        """잰 노이즈가 threshold 이상인 컷만 NR 노드를 켜고 나머지는 끈다 (잰 컷만).
+        basis: graded = 그레이딩된 화면에서 잰 값 (nr_measure), source = 원본을 분석해 잰 값."""
         with self.lock:
             if self.session is None or self.store is None:
                 return
             label = self.store.settings["nr_label"]
-            on, off = [], []
+            on, off, decided = [], [], {}
             for k, cuts in self.by_key.items():
-                a = self._analysis(k)
-                nz = (a or {}).get("stats", {}).get("noise")
+                if basis == "graded":
+                    nz = self.store.cuts.get(k, {}).get("gnoise")
+                else:
+                    a = self._analysis(k)
+                    nz = (a or {}).get("stats", {}).get("noise")
                 if nz is None:
                     continue
                 (on if nz >= threshold else off).extend(c["id"] for c in cuts)
+                decided[k] = bool(nz >= threshold)
 
         def run():
             a, _ = self.session.set_nodes_enabled(label, True, on) if on else (0, 0)
             b, _ = self.session.set_nodes_enabled(label, False, off) if off else (0, 0)
+            with self.lock:                                   # Resolve 에 쓴 뒤에 기록한다
+                for k, v in decided.items():
+                    self.store.cuts[k]["nr"] = v
+            self._bump()
             if not (a or b):
                 self._toast(f"라벨이 {label} 인 노드를 찾지 못했거나 분석된 컷이 없습니다", "warn")
             else:
@@ -1946,8 +2058,10 @@ class Engine:
                     "labels": cut.get("labels") or [],
                     "has_trim": st.settings["trim_label"].strip().lower() in (cut.get("labels") or []),
                     "trim": c.get("trim"),
-                    "has_nr": st.settings["nr_label"].strip().lower() in (cut.get("labels") or []),
-                    "has_grain": st.settings["grain_label"].strip().lower() in (cut.get("labels") or []),
+                    "has_nr": bool(self._nr_index(cut)),
+                    "nr_on": self._nr_state(k) if self._nr_index(cut) else None,
+                    "gnoise": c.get("gnoise"),
+                    "has_grain": any(lb.startswith(st.settings["grain_label"].strip().lower()) for lb in (cut.get("labels") or [])),
                     "strip": ({"url": f"thumb/{entry['thumb_s']}?v={entry.get('t', 0)}.{self.thumb_epoch}", "at": a.get("strip") or []}
                               if a and entry.get("thumb_s") and a.get("strip") else None),
                     "media_ok": cut["media_ok"], "media_note": cut.get("media_note") or entry.get("error"),

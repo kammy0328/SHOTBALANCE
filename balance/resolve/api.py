@@ -307,8 +307,9 @@ class ResolveSession:
         """새로 만든 LUT 파일을 Resolve 가 찾도록 목록을 다시 읽게 한다."""
         return bool(_call(self._project(), "RefreshLUTList", default=False))
 
-    def set_nodes_enabled(self, label: str, enabled: bool, cut_ids=None) -> tuple[int, int]:
-        """라벨이 label 인 노드를 켜거나 끈다 (대소문자 무시, 한 컷에 여러 개면 전부). cut_ids 가 없으면 모든 컷.
+    def set_nodes_enabled(self, label: str, enabled: bool, cut_ids=None, prefix: bool = True) -> tuple[int, int]:
+        """라벨이 label 로 시작하는 노드를 켜거나 끈다 (prefix=False 면 같은 것만. 대소문자 무시, 한 컷에 여러 개면 전부).
+        cut_ids 가 없으면 모든 컷.
         (바꾼 컷 수, 그 라벨의 노드가 없는 컷 수). Graph.SetNodeEnabled 는 Resolve 19 부터 있다."""
         want = label.strip().lower()
         done = missing = 0
@@ -317,7 +318,8 @@ class ResolveSession:
             if item is None:
                 continue
             graph = _call(item, "GetNodeGraph", default=None)
-            idx = [i + 1 for i, lb in enumerate(self._node_labels(item)) if lb.strip().lower() == want]
+            idx = [i + 1 for i, lb in enumerate(self._node_labels(item))
+                   if (lb.strip().lower().startswith(want) if prefix else lb.strip().lower() == want)]
             if not idx or not graph:
                 missing += 1
                 continue

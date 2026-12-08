@@ -831,3 +831,41 @@ def test_finish_on_one_selected_cut_uses_the_whole_timeline_as_reference(eng):
         wait(lambda: eng.job is None and not any(c["trim"] for c in eng.state()["cuts"]), 60)
     finally:
         MockProject.finish_look = False
+
+
+def test_nr_measured_on_graded_frames_and_paused_for_stills(eng):
+    """NR(Neat Video): 라벨 앞부분으로 찾고, 그레이딩된 화면에서 NR 을 끈 채로 노이즈를 재고, 스틸을 뽑는 동안 잠깐 끈다.
+    어떤 경우에도 끝나면 원래 상태(켜짐)로 돌아간다."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    items = eng.session._items
+    try:
+        s = eng.state()
+        nr = [c for c in s["cuts"] if c["has_nr"]]
+        assert len(nr) >= 4
+        eng.set_nodes("nr", True)
+        wait(lambda: all(c["nr_on"] for c in eng.state()["cuts"] if c["has_nr"]), 20)
+
+        def enabled(c):
+            g = items[c["id"]].graph
+            return [g.__dict__.get("enabled", {}).get(i + 1, True) for i, lb in enumerate(g.labels) if lb.lower().startswith("nr")]
+        eng.nr_measure()
+        wait(lambda: eng.job is None and all(c["gnoise"] is not None for c in eng.state()["cuts"] if c["has_nr"]), 120)
+        assert all(all(enabled(c)) for c in nr)                          # 재고 나서 다시 켰다
+        s = eng.state()
+        g = sorted(c["gnoise"] for c in s["cuts"] if c["has_nr"])
+        assert g[-1] > 2 * g[0]                                          # NR 을 끈 채로 재서 컷마다 다른 노이즈가 보인다
+        thr = g[len(g) // 2]
+        eng.auto_nr(thr, "graded")
+        wait(lambda: all(c["nr_on"] == (c["gnoise"] >= thr) for c in eng.state()["cuts"] if c["has_nr"]), 20)
+        assert all(all(enabled(c)) == (c["gnoise"] >= thr) for c in eng.state()["cuts"] if c["has_nr"])
+        # 검수: 스틸을 뽑는 동안 NR 이 켜진 화면을 렌더하지 않는다. 끝나면 켜 둔 컷은 다시 켜져 있다
+        proj = eng.session._project()
+        before = getattr(proj, "nr_renders", 0)
+        eng.qc()
+        wait(lambda: eng.job is None and eng.last_qc is not None, 120)
+        assert getattr(proj, "nr_renders", 0) == before
+        assert all(all(enabled(c)) == c["nr_on"] for c in eng.state()["cuts"] if c["has_nr"])
+        eng.set_nodes("nr", True)
+    finally:
+        MockProject.finish_look = False

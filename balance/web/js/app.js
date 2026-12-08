@@ -156,6 +156,7 @@ function renderBar() {
       : job.kind === "finish" ? `스틸 재는 중 ${job.done}/${job.total}`
       : job.kind === "qc" ? `검수 중 ${job.done}/${job.total}`
       : job.kind === "thumbs" ? `Resolve 화면 받는 중 ${job.done}/${job.total}`
+      : job.kind === "nr" ? `NR 판단용 노이즈 재는 중 ${job.done}/${job.total}`
       : job.kind === "grain" ? `노이즈 재는 중 ${job.done}/${job.total}`
       : job.kind === "suggest" ? `같은 세팅 찾는 중 ${job.done}/${job.total}`
       : job.kind === "sync" ? `타임라인에 쓰는 중 ${job.done}/${job.total}` : `분석 중 ${job.done}/${job.total}`;
@@ -954,7 +955,12 @@ function qcPop() {
 function nodesPop() {
   const st = ui.st, s = st.settings, cuts = st.cuts;
   const nNr = cuts.filter((c) => c.has_nr).length, nGr = cuts.filter((c) => c.has_grain).length;
-  const meas = cuts.filter((c) => c.noise != null && c.has_nr).map((c) => c.noise).sort((a, b) => a - b);
+  // 그레이딩된 화면에서 잰 값이 있으면 그것으로 (섀도를 들어 올려 커진 노이즈까지 잡힌다), 없으면 원본에서 잰 값으로
+  const graded = cuts.some((c) => c.has_nr && c.gnoise != null);
+  const basis = graded ? "graded" : "source";
+  const meas = cuts.filter((c) => c.has_nr && (graded ? c.gnoise : c.noise) != null).map((c) => graded ? c.gnoise : c.noise).sort((a, b) => a - b);
+  const nOn = cuts.filter((c) => c.has_nr && c.nr_on).length;
+  const sw = (key, on) => `<button class="switch" role="switch" aria-checked="${!!on}" data-set="${key}"><i></i></button>`;
   const todo = cuts.filter((c) => c.media_ok && c.noise == null).length;
   const gl = s.grain_label.trim().toLowerCase(), gcount = (c) => (c.labels || []).filter((l) => l.startsWith(gl)).length;
   const nGrN = cuts.filter((c) => gcount(c) > 0).length, nGrMax = Math.max(0, ...cuts.map(gcount)), gr = st.grain;
@@ -963,12 +969,14 @@ function nodesPop() {
   const row = (which, label, n) => `<div class="pop-row"><span>${which === "nr" ? "노이즈 리덕션" : "그레인"}<small>라벨 <input type="text" data-set="${which}_label" value="${F.esc(label)}" maxlength="40" spellcheck="false" style="width:74px"> , ${n}컷에 있음</small></span>
       <span class="pair"><button class="btn" data-node="${which}" data-on="1">전부 켜기</button><button class="btn" data-node="${which}" data-on="0">전부 끄기</button></span></div>`;
   const p = h("div", "pop is-wide", `<h3>NR · Grain 노드</h3>
-    <p class="pop-text">노드 라벨로 찾아 모든 컷에서 한꺼번에 켜고 끕니다. 컷을 골라 두면 고른 컷에만 적용합니다. Resolve 19 이상에서 됩니다.</p>
+    <p class="pop-text">라벨이 이 이름으로 시작하는 노드(NR, NR 2 …)를 모든 컷에서 한꺼번에 켜고 끕니다. 컷을 골라 두면 고른 컷에만 적용합니다. Resolve 19 이상에서 됩니다. Neat Video 의 설정값(강도 · 프로파일)은 Resolve API 로 바꿀 수 없어 켜고 끄기만 합니다.</p>
     ${row("nr", s.nr_label, nNr)}${row("grain", s.grain_label, nGr)}
     <div class="pop-sep"></div>
-    <div class="pop-row"><span>노이즈가 많은 컷만 NR 켜기<small id="nz-note"></small></span></div>
+    <div class="pop-row"><span>노이즈가 많은 컷만 NR 켜기<small id="nz-note"></small></span>
+      <button class="btn" id="nz-measure"${nNr ? "" : " disabled"} title="NR 을 끈 채로 컷마다 스틸 2장을 뽑아, 그레이딩된 화면의 노이즈를 잽니다">${graded ? "다시 재기" : "그레이딩된 화면에서 재기"}</button></div>
     ${meas.length >= 2 ? `<div class="strength" style="padding:0 12px 8px"><input type="range" id="nz-thr" min="0" max="1000" value="500" aria-label="노이즈 기준"><output id="nz-out"></output></div>
       <div class="pop-row"><span></span><button class="btn is-solid" id="nz-apply">이 기준으로 적용</button></div>` : ""}
+    <div class="pop-row"><span>스틸을 뽑는 동안 NR 끄기<small>마지막 다듬기 · 검수에서 스틸마다 Neat Video 를 렌더하지 않게 잠깐 끄고 원래대로 켭니다. 블랙 측정이 아주 조금 달라질 수 있지만 훨씬 빠릅니다. 지금 ${nOn}컷에서 켜져 있음</small></span>${sw("nr_off_stills", s.nr_off_stills !== false)}</div>
     <div class="pop-sep"></div>
     <div class="pop-row"><span>그레인을 컷의 노이즈에 맞추기<small>라벨이 ${F.esc(s.grain_label)} (으)로 시작하는 노드를 세기별로 여러 개 두면(예: Grain, Grain 2, Grain 3. 뒤로 갈수록 세게) 컷마다 그레이딩된 화면의 노이즈를 재서 하나를 골라 켭니다. 깨끗한 컷에는 센 것을, 거친 컷에는 약한 것을 켜 전체 질감을 맞춥니다. 컷당 스틸 2장. ${nGrN}컷에 ${nGrMax}단계</small></span>
       <button class="btn is-solid" id="grain-auto"${nGrN ? "" : " disabled"}>재고 맞추기</button></div>
@@ -982,18 +990,31 @@ function nodesPop() {
     const t = thr(), on = meas.filter((v) => v >= t).length;
     $("#nz-out", p).textContent = on + "컷";
     $("#nz-thr", p).style.setProperty("--p", $("#nz-thr", p).value / 10 + "%");
-    note.textContent = `측정한 ${meas.length}컷 중 ${on}컷은 켜고 ${meas.length - on}컷은 끕니다. 줄인 화면에서 잰 상대값이라 결과를 눈으로 확인하세요`;
+    note.textContent = `${graded ? "그레이딩된 화면(NR 끈 상태)" : "원본"}에서 잰 ${meas.length}컷 중 ${on}컷은 켜고 ${meas.length - on}컷은 끕니다. 결과를 눈으로 확인하세요`;
   };
   if (meas.length >= 2) {
     const r = $("#nz-thr", p);
     r.value = String(Math.round(1000 * Math.log(Math.max(mid, 1e-9) / Math.max(lo, 1e-9)) / Math.max(Math.log(hi / Math.max(lo, 1e-9)), 1e-9)));
     r.addEventListener("input", upd);
-    $("#nz-apply", p).addEventListener("click", () => { act("nodes/auto", { threshold: thr() }); closePop(); });
+    $("#nz-apply", p).addEventListener("click", () => { act("nodes/auto", { threshold: thr(), basis }); closePop(); });
   }
   upd();
   p.addEventListener("click", (e) => {
     const b = e.target.closest("[data-node]");
     if (b) { const keys = selKeys(); act("nodes", { which: b.dataset.node, on: b.dataset.on === "1", keys: keys.length ? keys : null }); return; }
+    const swb = e.target.closest("button.switch[data-set]");
+    if (swb) {
+      const on = swb.getAttribute("aria-checked") !== "true";
+      swb.setAttribute("aria-checked", String(on));
+      act("settings", { [swb.dataset.set]: on });
+      return;
+    }
+    if (e.target.closest("#nz-measure")) {
+      const keys = selKeys();
+      closePop(); act("nodes/measure", { keys: keys.length ? keys : null });
+      toast("NR 을 끈 채로 컷마다 스틸을 두 장씩 뽑아 노이즈를 잽니다. 끝나면 NR 은 원래대로 켜집니다");
+      return;
+    }
     if (e.target.closest("#grain-auto")) { closePop(); act("grain/auto"); toast("컷마다 스틸을 두 장씩 뽑아 노이즈를 잽니다. 끝날 때까지 Resolve 를 건드리지 마세요"); return; }
     if (e.target.closest('[data-do="analyze-all"]')) { closePop(); act("analyze/all"); toast("모든 컷의 노이즈를 측정합니다"); }
   });

@@ -308,6 +308,9 @@ class MockProject:
             enabled = getattr(graph, "enabled", None) or {}
             grains = [i + 1 for i, lb in enumerate(labels) if lb.startswith("grain")]
             var = (0.002 + (seed % 4) * 0.002) ** 2
+            if any(enabled.get(i + 1, True) for i, lb in enumerate(labels) if lb.startswith("nr")):
+                var *= 0.1                                   # NR (Neat Video) 이 켜져 있으면 원본 노이즈가 준다
+                self.nr_renders = getattr(self, "nr_renders", 0) + 1
             for k, idx in enumerate(grains):
                 if enabled.get(idx, True):
                     var += (0.004 * (k + 1)) ** 2
