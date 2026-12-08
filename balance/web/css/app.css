@@ -584,3 +584,12 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001s !important; animation-iteration-count: 1 !important; transition-duration: .001s !important; }
 }
+
+.ng-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 12px 8px; }
+.ng-chip { display: inline-grid; gap: 1px; padding: 5px 8px; border: 1px solid var(--k3); border-radius: 6px; background: var(--k1); }
+.ng-chip b { font: 600 12px/1.2 var(--font); color: var(--k8); }
+.ng-chip small { font: 10.5px/1.2 var(--font); color: var(--k5); }
+.ng-arrow { color: var(--k5); font-size: 12px; }
+.ng-list { margin: 0 12px 6px 30px; padding: 0; display: grid; gap: 4px; font: 12.5px/1.5 var(--font); color: var(--k7); }
+.ng-list b { color: var(--k8); }
+.qc-item.is-info .qc-dot { background: var(--k5); }
