@@ -33,6 +33,7 @@ UNDO_DEPTH = 60
 
 
 PLAYHEAD_POLL = 0.7        # Resolve 재생헤드를 읽는 간격 (초)
+PLAYHEAD_SLOW = 4.0        # 재생헤드 아래 컷을 못 읽는 동안 · Resolve 가 느릴 때의 간격
 SKIN_MIN_Q = 0.25          # 피부톤 비교에 쓰는 얼굴의 최소 품질 (매칭과 같은 기준)
 SKIN_FLAG = 2.0            # 같은 인물 피부가 WB 버튼 이만큼 다르면 카드에 표시
 SKIN_MIN_FIX = 0.5         # 이보다 작은 차이는 맞추지 않는다 (얼굴 측정의 흔들림)
@@ -125,6 +126,8 @@ class Engine:
         self._ph_cut: str | None = None            # 마지막으로 본 재생헤드 아래 컷 (None: 다음 번은 조용히 기록만)
         self._goto_cut: str | None = None          # ShotBalance 가 재생헤드를 옮겨 놓은 컷
         self._goto_at = 0.0
+        self._ph_miss = 0
+        self._ph_next = 0.0
         self._ph_stop = threading.Event()
         threading.Thread(target=self._playhead_loop, name="playhead", daemon=True).start()
 
@@ -658,11 +661,19 @@ class Engine:
                 return
             if not self.rworker.q.empty() or time.time() - self._goto_at < 1.0 or not self.has_viewer():
                 return
+            # 재생헤드 아래 컷을 못 읽는 동안(Resolve 가 닫힘 · 다른 타임라인 · 컷 사이 빈 곳)은 천천히 묻는다
+            if time.time() < self._ph_next:
+                return
         self.rworker.submit(self._poll_playhead)
 
     def _poll_playhead(self) -> None:
+        t0 = time.time()
         cid = self.session.current_cut() if self.session is not None else None
         with self.lock:
+            self._ph_miss = 0 if cid is not None else self._ph_miss + 1
+            # 못 읽는 일이 이어지거나 한 번 묻는 데 오래 걸리면 (Resolve 가 바쁨) 간격을 늘린다
+            slow = self._ph_miss >= 5 or time.time() - t0 > 0.3
+            self._ph_next = time.time() + (PLAYHEAD_SLOW if slow else 0.0)
             if cid is None or self.job is not None or cid == self._ph_cut:
                 return
             first, self._ph_cut = self._ph_cut is None, cid
