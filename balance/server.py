@@ -94,6 +94,7 @@ def _actions(engine: Engine, quit_cb):
                                           (float(d["floor"]) if d.get("floor") is not None else None)),
         "shadow": lambda d: engine.shadow(str(d.get("action", "run")), d.get("keys"), str(d.get("strength", "mid")),
                                           float(d.get("top", 0.30))),
+        "reset": lambda d: engine.reset_cuts(d.get("keys"), str(d.get("level", "values"))),
         "copy": lambda d: engine.copy_cut(str(d.get("key", ""))),
         "paste": lambda d: engine.paste_cut(d.get("keys"), str(d.get("mode", "result")), d.get("parts")),
         "qc": lambda d: engine.qc(d.get("keys"), str(d.get("strict", "normal"))),

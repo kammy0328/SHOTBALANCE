@@ -1265,6 +1265,7 @@ function settingsPop() {
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
     <button class="pop-item" data-do="finish" title="그레이딩을 끝낸 뒤, 컷마다 조금씩 다른 블랙 · 화이트 레벨을 TRIM 노드로 맞춥니다">${icon("i-ring")}마지막 다듬기 (블랙 · 화이트)</button>
+    <button class="pop-item" data-do="reset-all">${icon("i-undo")}타임라인 전체 초기화…</button>
     <button class="pop-item" data-do="node-guide">${icon("i-layers")}노드 구성 보기 · 점검</button>
     <button class="pop-item" data-do="shadow" title="필름 룩(LOOK) 이 뭉개는 블랙 근처를 ADJ 노드에서 미리 펼칩니다">${icon("i-wave")}암부 디테일 (ADJ)</button>
     <button class="pop-item" data-do="nodes">${icon("i-layers")}NR · Grain 노드 켜기/끄기</button>
@@ -1356,6 +1357,8 @@ function cutMenu(x, y) {
     null,
     ["lock", cuts.every((c) => c.locked) ? "잠금 풀기" : "잠금", "L", !cuts.length],
     ["exclude", cuts.every((c) => c.excluded) ? "매칭에 다시 넣기" : "매칭에서 제외", "X", !cuts.length],
+    null,
+    ["reset", cuts.length > 1 ? `고른 ${cuts.length}컷 초기화…` : "이 컷 초기화…", "", !cuts.length],
   ];
   const m = h("div", "ctx-menu", items.map((it) => it ? `<button data-cm="${it[0]}"${it[3] ? " disabled" : ""}><span>${it[1]}</span><kbd>${it[2]}</kbd></button>` : "<hr>").join(""));
   document.body.appendChild(m);
@@ -1372,9 +1375,25 @@ function cutMenu(x, y) {
     else if (d === "paste-pick") openPop($("#btn-settings"), pastePop(), "paste");
     else if (d === "lock") toggleFlag("locked");
     else if (d === "exclude") toggleFlag("excluded");
+    else if (d === "reset") openPop($("#btn-settings"), resetPop(false), "reset");
   });
 }
 function closeMenu() { if (ui.menu) { ui.menu.remove(); ui.menu = null; } }
+
+/* 초기화: 고른 컷 또는 타임라인 전체 */
+function resetPop(whole) {
+  const n = whole ? ui.st.cuts.length : selKeys().length;
+  const p = h("div", "pop", `<h3>${whole ? "타임라인 전체 초기화" : `고른 ${n}컷 초기화`}</h3>
+    <p class="pop-text">Resolve 의 EXPOSURE · MATCH · TRIM · ADJ 노드에도 바로 씁니다. <b>Ctrl+Z</b> 로 되돌릴 수 있습니다 (노드도 함께).</p>
+    <button class="pop-item" data-rs="values">${icon("i-undo")}<span><b>보정값만 초기화</b><small>손으로 바꾼 값 · 잠금 · 붙여넣은 값 · 마지막 다듬기 · 암부 디테일을 지웁니다. 그룹과 자동 매칭은 그대로${whole ? ". 그룹 전체에 준 조정도 지웁니다" : ""}</small></span></button>
+    <button class="pop-item" data-rs="all">${icon("i-ban")}<span><b>처음 상태로</b><small>${whole ? "위에 더해 그룹을 모두 지우고 자동 매칭 값도 지웁니다. 모든 컷이 보정 없음이 됩니다" : "위에 더해 그룹에서 빼고 자동 매칭 값도 지웁니다. 이 컷은 보정 없음이 됩니다"}</small></span></button>`);
+  p.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-rs]"); if (!b) return;
+    closePop();
+    act("reset", { keys: whole ? null : selKeys(), level: b.dataset.rs });
+  });
+  return p;
+}
 
 function helpPop() {
   const row = (keys, text) => `<span>${keys.map((k) => `<kbd>${k}</kbd>`).join("")}</span><span>${text}</span>`;
@@ -1545,6 +1564,7 @@ function wire() {
     else if (d === "finish") { openPop($("#btn-settings"), finishPop(), "finish"); }
     else if (d === "nodes") { openPop($("#btn-settings"), nodesPop(), "nodes"); }
     else if (d === "shadow") { openPop($("#btn-settings"), shadowPop(), "shadow"); }
+    else if (d === "reset-all") { openPop($("#btn-settings"), resetPop(true), "reset"); }
     else if (d === "rewrite") { closePop(); act("apply", { force: true }); }
     else if (d === "check") { closePop(); const ks = selKeys(); if (ks.length === 1) act("check", { key: ks[0] }); else toast("점검할 컷을 하나만 고르세요"); }
     else if (d === "timelines") openPop($("#btn-settings"), timelinesPop(), "timelines");

@@ -340,15 +340,18 @@ class Engine:
         user = self.store.cuts.get(cut["key"], {}).get("space")
         if user in spaces.SPACES:
             return user, "user"
-        sid = spaces.from_resolve_name(cut.get("resolve_space"))
-        if sid is None and not self.conn.get("rcm"):
-            # 수동 컬러 매니지먼트 (또는 아무것도 정하지 않은 프로젝트): Resolve 에 입력 색공간이 없다.
+        managed = bool(self.conn.get("rcm") or self.conn.get("aces"))
+        # 색 관리를 하지 않는 프로젝트(DaVinci YRGB, 수동 CST)에서는 클립의 'Input Color Space' 를 Resolve 가 쓰지 않는다.
+        # 그런데도 타임라인 색공간(예: Rec.709 Gamma 2.4)이 그대로 들어 있어 믿으면 안 된다
+        sid = spaces.from_resolve_name(cut.get("resolve_space")) if managed else None
+        if not managed:
             # 클립 메타데이터(감마 메모 · 카메라 기종)로 정한다. IDT 노드의 CST 설정은 API 로 읽을 수 없다
             cam, _why = spaces.from_camera(cut.get("meta"))
             if cam:
                 return cam, "camera"
-            if self._cm(cut)["manual"] and guess and guess.get("space") and guess.get("confidence", 0) >= 0.5:
+            if guess and guess.get("space") and guess.get("confidence", 0) >= 0.5:
                 return guess["space"], "guess"
+            return st["default_log"], "default"
         if sid is None and self.conn.get("rcm"):
             # 클립에 따로 정한 값이 없거나('프로젝트 설정 따름', 빈 값) 모르는 이름이면 프로젝트의 입력 색공간을 따른다
             sid = spaces.from_resolve_name(self.conn.get("input_space"))
@@ -2306,6 +2309,59 @@ class Engine:
         what = {"result": "값을 그대로", "intent": "손으로 바꾼 값을"}[mode if mode in ("result", "intent") else "result"]
         self._toast(f"{cb['index']:02d}번 컷의 {what} {len(keys)}컷에 붙여 넣었습니다"
                     + (" (붙인 컷은 잠겼습니다. 잠금을 풀면 자동값으로 돌아갑니다)" if mode == "result" and {"exposure", "sat"} & set(parts) else ""), "ok")
+
+    def reset_cuts(self, keys=None, level: str = "values") -> None:
+        """초기화. keys 가 없으면 타임라인 전체.
+        level: values = 보정값만 (손으로 바꾼 값 · 잠금 · 붙여넣은 값 · 마지막 다듬기(TRIM) · 암부 디테일(ADJ)). 그룹과 자동 매칭은 그대로.
+               all    = 처음 상태로 (위에 더해 그룹에서 빼고 자동값을 지운다. 타임라인 전체면 그룹도 지운다).
+        Resolve 의 EXPOSURE · MATCH · TRIM · ADJ 노드에도 바로 쓴다. Ctrl+Z 로 되돌릴 수 있다 (노드도 함께)."""
+        with self.lock:
+            if self.store is None:
+                return
+            if self.job is not None:
+                self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
+                return
+            whole = keys is None
+            ks = [k for k in (self.by_key if whole else keys) if k in self.by_key]
+            if not ks:
+                return
+            self._push_undo()
+            regroup: set[str] = set()
+            for k in ks:
+                c = self.store.cut(k)
+                c["intent"] = new_intent()
+                c["locked"], c["frozen"] = False, None
+                for f in ("use_exp", "use_wb", "use_black", "use_sat"):
+                    c[f] = None
+                c["trim"], c["adj"] = None, None
+                if level == "all":
+                    c["excluded"] = False
+                    if c.get("group"):
+                        regroup.add(c["group"])
+            if level == "all":
+                if whole:
+                    for c in self.store.cuts.values():
+                        c["group"], c["auto"] = None, None
+                    self.store.groups.clear()
+                    self.store.data["group_order"] = []
+                    regroup = set()
+                else:
+                    regroup |= self._move(ks, None)
+                for gid in list(regroup):
+                    if gid in self.store.groups and not self._group_keys(gid):
+                        del self.store.groups[gid]
+                        self.store.data["group_order"] = [g for g in self.store.data["group_order"] if g != gid]
+                        regroup.discard(gid)
+                self._rematch([g for g in regroup if g in self.store.groups])
+            if whole:
+                for g in self.store.groups.values():          # 그룹 전체에 준 밝게 · 따뜻하게 · 채도도
+                    g["intent"] = new_intent()
+                self.last_finish = self.last_shadow = None
+        self._bump()
+        self._schedule_apply()
+        self._sync_nodes(ks, ["trim", "adj"])
+        what = "타임라인 전체" if whole else f"{len(ks)}컷"
+        self._toast(f"{what}을(를) " + ("처음 상태로 되돌렸습니다" if level == "all" else "보정값만 초기화했습니다") + ". Ctrl+Z 로 되돌릴 수 있습니다", "ok")
 
     def _sync_nodes(self, keys, parts) -> None:
         """ShotBalance 가 기억하는 TRIM · ADJ · NR · 그레인 상태를 Resolve 노드에 그대로 쓴다 (붙여넣기 · 되돌리기 뒤)."""

@@ -937,6 +937,11 @@ def test_manual_color_management_is_recognized(eng):
         m = eng._cm(cut)
         assert m["manual"] and m["idt"] == 2 and m["odt"] == 6 and not m["exposure_before_idt"]
         assert eng._space_for(cut) == ("logc4_awg4", "camera")
+        # 색 관리를 하지 않는 프로젝트에서 클립 속성에 남아 있는 타임라인 색공간(Rec.709 Gamma 2.4)은 믿지 않는다
+        assert eng._space_for(dict(cut, resolve_space="Rec.709 Gamma 2.4")) == ("logc4_awg4", "camera")
+        nometa = dict(cut, resolve_space="Rec.709 Gamma 2.4", meta={})
+        assert eng._space_for(nometa) == (eng.store.settings["default_log"], "default")
+        assert eng._space_for(nometa, {"space": "slog3_sgamut3cine", "confidence": 0.6}) == ("slog3_sgamut3cine", "guess")
         # 라벨이 없어도 도구로 안다. EXPOSURE 가 IDT 앞이면 알려 준다
         cut2 = dict(cut, labels=["exposure", "node 2", "look", "grain"], tools=[[], ["color space transform"], ["filmconvert nitrate"], []], node_index=1)
         m2 = eng._cm(cut2)
@@ -1019,3 +1024,36 @@ def test_copy_paste_values_between_cuts(eng):
     eng.undo()
     eng.store.cut(a["key"])["intent"].update(exp=0.0, temp=0.0, sat=0.0)
     eng.store.cut(a["key"])["trim"] = None
+
+
+def test_reset_one_cut_and_whole_timeline(eng):
+    """초기화: 고른 컷의 보정값만 / 처음 상태로, 타임라인 전체. Ctrl+Z 로 되돌린다 (TRIM 노드도)."""
+    from balance.color import finlut
+    s = eng.state()
+    cuts = [c for c in s["cuts"] if c["group"] and c["has_trim"]]
+    a = cuts[0]
+    items = eng.session._items
+    tl = lambda c: items[c["id"]].graph.luts.get(items[c["id"]].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    eng.store.cut(a["key"])["intent"].update(exp=0.5, sat=0.3)
+    eng.store.cut(a["key"])["trim"] = {"slope": 1.0, "offset": [0, 0, 0], "lut": finlut.norm({"lift": [-6, -6, -6], "enc": "d"})}
+    eng._sync_nodes([a["key"]], ["trim"])
+    wait(lambda: tl(a) != "", 20)
+    groups = len(eng.store.groups)
+    eng.reset_cuts([a["key"]], "values")
+    c = eng.store.cuts[a["key"]]
+    assert c["intent"]["exp"] == 0 and c["intent"]["sat"] == 0 and c["trim"] is None and c["group"] == a["group"]
+    wait(lambda: tl(a) == "", 20)
+    eng.undo()
+    assert eng.store.cuts[a["key"]]["intent"]["exp"] == 0.5
+    wait(lambda: tl(a) != "", 20)
+    eng.reset_cuts([a["key"]], "all")
+    assert eng.store.cuts[a["key"]]["group"] is None and eng.total(a["key"])["exp"] == 0
+    eng.undo()
+    assert eng.store.cuts[a["key"]]["group"] == a["group"]
+    eng.reset_cuts(None, "all")
+    assert not eng.store.groups and all(eng.total(c["key"])["exp"] == 0 and eng.total(c["key"])["sat"] == 1 for c in s["cuts"])
+    eng.undo()
+    assert len(eng.store.groups) == groups
+    eng.store.cut(a["key"])["intent"].update(exp=0.0, sat=0.0)
+    eng.store.cut(a["key"])["trim"] = None
+    eng._sync_nodes([a["key"]], ["trim"])
