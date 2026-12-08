@@ -1380,6 +1380,15 @@ function conNudge(dir, half) {
   intent({ con: dir * (half ? 0.5 : 1) * ui.st.steps.sat });             // 5% · 2.5% (채도와 같은 단위: log2(1.05))
 }
 
+// WB 단축키: 화면의 버튼과 같은 양 (1칸, Shift 는 절반 버튼)
+function wbNudge(kind, dir, half) {
+  const v = dir * (half ? 0.5 : 1);
+  const b = $(`${half ? ".wb-half" : ".wb-btn"}[data-${kind}="${v}"]`);
+  if (!b || b.disabled || mode() === "none") return;
+  flash(b, "is-down", 130);
+  intent({ [kind]: v });
+}
+
 function nudge(dir, ev) {
   const b = $(dir > 0 ? "#step-up" : "#step-down");
   if (b.disabled || mode() === "none") return;
@@ -1680,6 +1689,9 @@ function helpPop() {
     ${row(["Shift", "↑"], "10분의 1 스톱씩")}
     ${row(["Ctrl", "↑"], "1 스톱씩")}
     ${row(["[", "]"], "채도 낮추기와 올리기 (5%. Shift 2%, Ctrl 20%)")}
+    ${row([";", "'"], "차갑게 · 따뜻하게 (WB 1칸. Shift 절반)")}
+    ${row([",", "."], "그린 · 마젠타 (WB 1칸. Shift 절반)")}
+    ${row(["Alt", "↑"], "대비 올리기, Alt ↓ 내리기 (5%. Shift 2.5%. Mac 은 ⌥)")}
     ${row(["Tab"], "컷 ↔ 그룹 전체")}
     ${row(["R"], "기준 컷으로 지정")}
     ${row(["L"], "잠금")}
@@ -2016,32 +2028,43 @@ function wire() {
     if (e.key === "Escape") { if (ui.pop) return closePop(); if (tag === "input") return e.target.blur(); if (ui.sel.size) { ui.sel.clear(); afterSelect(); } return; }
     if (tag === "input" || tag === "select" || tag === "textarea") return;
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); return act(e.shiftKey ? "redo" : "undo"); }
-    if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); return act("redo"); }
-    if (mod && e.key.toLowerCase() === "c") { e.preventDefault(); return copyCut(); }
-    if (mod && e.key.toLowerCase() === "v") { e.preventDefault(); return e.shiftKey ? openPop($("#btn-settings"), pastePop(), "paste") : pasteCut(); }
-    if (mod && e.key.toLowerCase() === "a") { e.preventDefault(); ui.sel = new Set(visibleCuts().map((c) => c.id)); return afterSelect(); }
+    if (mod && e.code === "KeyZ") { e.preventDefault(); return act(e.shiftKey ? "redo" : "undo"); }
+    if (mod && e.code === "KeyY") { e.preventDefault(); return act("redo"); }
+    if (mod && e.code === "KeyC") { e.preventDefault(); return copyCut(); }
+    if (mod && e.code === "KeyV") { e.preventDefault(); return e.shiftKey ? openPop($("#btn-settings"), pastePop(), "paste") : pasteCut(); }
+    if (mod && e.code === "KeyA") { e.preventDefault(); ui.sel = new Set(visibleCuts().map((c) => c.id)); return afterSelect(); }
+    // 기호 · 문자 키는 e.code(자판 위치)로 본다: Shift 를 누르면 e.key 가 "{" 로 바뀌고,
+    // 한글 입력 상태에서는 문자 키가 "ㄱ" 같은 글자로 와서 단축키가 먹지 않는다
+    if (e.altKey && !mod && (e.key === "ArrowUp" || e.key === "ArrowDown")) { e.preventDefault(); return conNudge(e.key === "ArrowUp" ? 1 : -1, e.shiftKey); }
+    if (!mod && !e.altKey) {
+      switch (e.code) {
+        case "Semicolon": e.preventDefault(); return wbNudge("temp", -1, e.shiftKey);
+        case "Quote": e.preventDefault(); return wbNudge("temp", 1, e.shiftKey);
+        case "Comma": e.preventDefault(); return wbNudge("tint", -1, e.shiftKey);
+        case "Period": e.preventDefault(); return wbNudge("tint", 1, e.shiftKey);
+      }
+    }
+    if (e.code === "BracketRight") { e.preventDefault(); return satNudge(1, e); }
+    if (e.code === "BracketLeft") { e.preventDefault(); return satNudge(-1, e); }
     switch (e.key) {
       case "ArrowRight": e.preventDefault(); return ui.view === "edge" ? movePair(1) : move(1, e);
       case "ArrowLeft": e.preventDefault(); return ui.view === "edge" ? movePair(-1) : move(-1, e);
       case "ArrowUp": case "+": case "=": e.preventDefault(); return nudge(1, e);
       case "ArrowDown": case "-": case "_": e.preventDefault(); return nudge(-1, e);
-      case "]": e.preventDefault(); return satNudge(1, e);
-      case "[": e.preventDefault(); return satNudge(-1, e);
       case "Tab": if (mode() !== "none" && activeGroup() && ui.sel.size) { e.preventDefault(); ui.scope = ui.scope === "cut" ? "group" : "cut"; renderMeter(); } return;
       case "\\": if (!ui.compare) { ui.compare = true; $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "before")); ui.view === "edge" ? renderPairs() : renderGrid(); } return;
       case "?": return openPop($("#btn-help"), helpPop(), "help");
     }
     if (mod || e.altKey) return;
-    switch (e.key.toLowerCase()) {
-      case "r": return toggleFlag("ref");
-      case "l": return toggleFlag("locked");
-      case "x": return toggleFlag("excluded");
-      case "g": return newGroup();
-      case "b": return setView(ui.view === "edge" ? "cut" : "edge");
-      case "k": return setClip(!ui.clip);
-      case "0": return intent({ reset: true });
-      case "a": return ui.st.job ? null : act("analyze", {});
+    switch (e.code) {
+      case "KeyR": return toggleFlag("ref");
+      case "KeyL": return toggleFlag("locked");
+      case "KeyX": return toggleFlag("excluded");
+      case "KeyG": return newGroup();
+      case "KeyB": return setView(ui.view === "edge" ? "cut" : "edge");
+      case "KeyK": return setClip(!ui.clip);
+      case "Digit0": case "Numpad0": return intent({ reset: true });
+      case "KeyA": return ui.st.job ? null : act("analyze", {});
     }
   });
   document.addEventListener("keyup", (e) => {
