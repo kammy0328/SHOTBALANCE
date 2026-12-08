@@ -25,8 +25,31 @@ def cut_key(src_name: str, src_in: int, src_out: int) -> str:
     return f"{os.path.basename(src_name).lower()}|{int(src_in)}|{int(src_out)}"
 
 
+def base_key(key: str) -> str:
+    """'따로 보정' 한 컷의 키(…|in|out#id)에서 소스 구간 키만."""
+    return key.split("#", 1)[0]
+
+
+class AnalysisMap(dict):
+    """분석 결과는 소스 구간마다 하나다: '따로 보정' 한 컷의 키(#…)로 찾아도 같은 구간의 결과를 준다."""
+    def __getitem__(self, k):
+        return super().__getitem__(base_key(k))
+
+    def __setitem__(self, k, v):
+        super().__setitem__(base_key(k), v)
+
+    def __contains__(self, k):
+        return super().__contains__(base_key(k))
+
+    def get(self, k, default=None):
+        return super().get(base_key(k), default)
+
+    def pop(self, k, *a):
+        return super().pop(base_key(k), *a)
+
+
 def split_key(key: str) -> tuple[str, int, int]:
-    name, a, b = key.rsplit("|", 2)
+    name, a, b = base_key(key).rsplit("|", 2)
     return name, int(a), int(b)
 
 
@@ -64,7 +87,7 @@ class ProjectStore:
         self._dirty_analysis = False
         self.data = {"schema": SCHEMA, "project": {"name": project_name, "id": project_id},
                      "settings": dict(DEFAULT_SETTINGS), "groups": {}, "group_order": [], "cuts": {}, "next_group": 1}
-        self.analysis: dict[str, dict] = {}
+        self.analysis: dict[str, dict] = AnalysisMap()
         self._load()
 
     # ---------------------------------------------------------------- io
@@ -88,9 +111,9 @@ class ProjectStore:
                 pass
         try:
             if self.analysis_path.is_file():
-                self.analysis = json.loads(self.analysis_path.read_text(encoding="utf-8"))
+                self.analysis = AnalysisMap(json.loads(self.analysis_path.read_text(encoding="utf-8")))
         except Exception:  # noqa: BLE001
-            self.analysis = {}
+            self.analysis = AnalysisMap()
 
     def touch(self, analysis: bool = False) -> None:
         with self._lock:
@@ -156,10 +179,11 @@ class ProjectStore:
     def snapshot(self) -> dict:
         """되돌리기용: 사용자 값만 복사한다 (분석 캐시는 제외)."""
         return copy.deepcopy({"groups": self.data["groups"], "group_order": self.data["group_order"],
-                              "cuts": self.data["cuts"], "next_group": self.data["next_group"]})
+                              "cuts": self.data["cuts"], "next_group": self.data["next_group"], "split": self.data.get("split", [])})
 
     def restore(self, snap: dict) -> None:
         snap = copy.deepcopy(snap)
         for k in ("groups", "group_order", "cuts", "next_group"):
             self.data[k] = snap[k]
+        self.data["split"] = snap.get("split", [])
         self.touch()

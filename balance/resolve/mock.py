@@ -190,6 +190,13 @@ class MockTimeline:
     def GetItemListInTrack(self, kind, idx):
         return list(self.items) if kind == "video" and idx == 1 else []
 
+    def GetCurrentTimecode(self):
+        if self.playhead:
+            return self.playhead
+        f = self.start_frame
+        b = int(round(self.fps))
+        return f"{f // b // 3600:02d}:{f // b // 60 % 60:02d}:{f // b % 60:02d}:{f % b:02d}"
+
     def SetCurrentTimecode(self, tc):
         self.playhead = tc
         try:

@@ -1,5 +1,6 @@
 """엔진 전체 흐름: (가짜) Resolve 연결 → 분석 → 매칭 → SetCDL 까지."""
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -582,6 +583,8 @@ def test_finish_pass_on_graded_stills(eng):
             eng.store.cuts[c["key"]]["trim"] = {"slope": 1.02, "offset": [0.01, 0.0, -0.01], "knee": 0, "ceil": 0}
         eng.finish("run")
         wait(lambda: eng.job is None and eng.last_finish is not None, 300)
+        if eng.last_finish.get("enc") == "i":
+            assert (eng.store.data.get("trim_enc") or {}).get("enc") == "i"     # 알아낸 TRIM 위치를 기억한다
         assert eng.session.resolve.page == "color"            # 스틸은 컬러 페이지에서만 나온다
         f = eng.last_finish
         tg, rows = f["targets"], f["rows"]
@@ -650,6 +653,7 @@ def test_finish_when_trim_sits_after_the_output_transform(eng):
     from balance.resolve.mock import MockProject
     MockProject.finish_look = True
     MockProject.render_shots = True      # 스틸에 실제 컷의 프레임: 원본과 견줘 대비를 잰다
+    eng.store.data.pop("trim_enc", None)    # 같은 라벨이지만 이번에는 TRIM 이 출력 변환 뒤 (가짜 Resolve 의 설정만 바뀜)
     MockProject.trim_display = True
     try:
         eng.finish("run", parts=["levels", "tint", "contrast"])
@@ -889,6 +893,7 @@ def test_shadow_detail_in_adj_before_the_look(eng):
         print("SHADOW", len(rows), len(fixed), [(r["index"], r.get("why"), r.get("detail_x") and round(r["detail_x"], 2),
               r.get("crushed_before") and round(r["crushed_before"], 3), r.get("crushed_after") and round(r["crushed_after"], 3)) for r in rows])
         assert len(fixed) >= 5
+        assert any(r.get("predicted") for r in fixed)                    # 같은 그룹은 처음 컷의 곡선을 함께 쓴다 (스틸 1장)
         for r in fixed:
             assert r["crushed_after"] < r["crushed_before"] or r["crushed_before"] < 0.01, r
             assert abs(r["above_shift"]) < 0.006 and abs(r["black_after"] - r["black_before"]) < 0.01, r
@@ -1145,3 +1150,199 @@ def test_contrast_before_saturation_in_match(eng):
     assert np.allclose(c - c.mean(), np.array([0.45, 0.40, 0.35]) - 0.40, atol=2e-3)   # 채널 차이(색)는 그대로
     assert c.mean() > 0.40                                            # 그레이보다 밝은 곳은 더 밝게
     eng.intent("cut", [a["key"]], reset=True)
+
+
+def test_film_fade_same_lut_for_the_group(eng):
+    """필름 페이드: 그룹 전체에 같은 곡선 = 다듬기 값이 없는 컷끼리는 같은 LUT 파일 하나. 다듬기 초기화가 페이드를 지우지 않는다."""
+    from balance.color import finlut
+    s = eng.state()
+    g = s["groups"][0]["id"]
+    keys = list({c["key"] for c in s["cuts"] if c["group"] == g and c["has_trim"]})
+    for k in keys:
+        eng.store.cut(k)["trim"] = None
+    eng.set_fade(keys, "matte")
+    items = eng.session._items
+    ids = [c["id"] for c in eng.cuts if c["key"] in keys]
+    tl = lambda i: items[i].graph.luts.get(items[i].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    wait(lambda: all("_f08z01006" in tl(i) for i in ids), 20)
+    assert len({tl(i) for i in ids}) == 1                             # 모두 같은 파일
+    st = next(c for c in eng.state()["cuts"] if c["key"] == keys[0])
+    assert st["film_fade"] == finlut.PRESETS["matte"]
+    eng.set_fade(keys[:1], change={"fl": 2})
+    assert next(c for c in eng.state()["cuts"] if c["key"] == keys[0])["film_fade"]["fl"] == 10
+    # 마지막 다듬기의 '값 지우기' 는 페이드를 남긴다
+    eng.finish("reset", keys=keys)
+    wait(lambda: eng.job is None, 60)
+    assert all(next(c for c in eng.state()["cuts"] if c["key"] == k)["film_fade"] for k in keys)
+    eng.set_fade(keys, "off")
+    assert all(eng.store.cuts[k].get("trim") is None for k in keys)
+    wait(lambda: all(tl(i) == "" for i in ids), 20)
+
+
+def test_resolve_diagnose(eng):
+    """연동 점검: 스틸 · LUT 읽기/쓰기 · 노드 켜고 끄기(화면으로 확인) · LOOK 을 끈 화면이 로그인지. 끝나면 노드는 원래대로."""
+    from balance.resolve.mock import MockProject
+    MockProject.finish_look = True
+    MockProject.render_shots = True
+    MockProject.ofx_look = True
+    try:
+        eng.last_diag = None
+        eng.diagnose()
+        wait(lambda: eng.job is None and eng.last_diag is not None, 120)
+        rows = {r["id"]: r for r in eng.last_diag["rows"]}
+        print("DIAG", [(r["id"], r["status"], r["detail"][:60]) for r in eng.last_diag["rows"]])
+        for k in ("still", "read_lut", "write_lut", "node_enable", "look_raw"):
+            assert rows[k]["status"] == "ok", rows[k]
+        caps = eng.state()["caps"]
+        assert caps["node_enable"] is True and caps["still"] is True and caps["estimate"]["finish"] >= 0
+        items = eng.session._items
+        en = lambda i, lb: (getattr(i.graph, "enabled", None) or {}).get(i.graph.labels.index(lb) + 1, True)   # noqa: E731
+        assert all(en(i, "LOOK") and en(i, "TRIM") for i in items.values() if "LOOK" in i.graph.labels and "TRIM" in i.graph.labels)
+    finally:
+        MockProject.finish_look = False
+        MockProject.render_shots = False
+        MockProject.ofx_look = False
+
+
+def test_repeated_source_range_shares_values_until_split(eng):
+    """같은 소스 구간을 두 번 쓴 컷: 기본은 값을 함께 쓰고, '이 컷만 따로 보정' 하면 지금 값에서 따로. 되돌리면 다시 함께."""
+    a, b = eng.cuts[1], eng.cuts[4]
+    b0 = (b["key"], b.get("base_key"))
+    try:
+        b["key"] = b["base_key"] = a["key"]
+        eng._set_cuts(eng.cuts)
+        s = {c["id"]: c for c in eng.state()["cuts"]}
+        assert s[a["id"]]["shared"] == 2 and s[b["id"]]["shared"] == 2
+        eng.intent("cut", [a["key"]], exp=0.33)
+        assert eng.total(a["key"])["exp"] == eng.total(b["key"])["exp"]          # 함께 바뀐다
+        eng.split_cuts([b["id"]], True)
+        nb = next(c for c in eng.cuts if c["id"] == b["id"])
+        assert nb["key"] != a["key"] and "#" in nb["key"]
+        assert eng.store.cuts[nb["key"]]["intent"]["exp"] == 0.33              # 지금 값에서 시작
+        assert eng._analysis(nb["key"]) is eng._analysis(a["key"])             # 분석은 같은 구간 것을 쓴다
+        eng.intent("cut", [nb["key"]], exp=-1.0)
+        assert eng.store.cuts[a["key"]]["intent"]["exp"] == 0.33               # 따로
+        eng.undo(); eng.undo()
+        assert next(c for c in eng.cuts if c["id"] == b["id"])["key"] == a["key"]
+    finally:
+        eng.store.data["split"] = []
+        b["key"], b["base_key"] = b0[0], b0[0]
+        eng._set_cuts(eng.cuts)
+        eng.intent("cut", [a["key"]], reset=True)
+
+
+def test_undo_merges_repeated_presses(eng):
+    """같은 버튼을 연달아 누른 것(누르고 있기)은 되돌리기 한 번에 전부 되돌아간다."""
+    k = eng.cuts[2]["key"]
+    eng.intent("cut", [k], reset=True)
+    n0 = len(eng.undo_stack)
+    for _ in range(5):
+        eng.intent("cut", [k], exp=0.1)
+    assert len(eng.undo_stack) == n0 + 1
+    assert abs(eng.store.cuts[k]["intent"]["exp"] - 0.5) < 1e-6
+    eng.undo()
+    assert eng.store.cuts[k]["intent"]["exp"] == 0
+    eng.intent("cut", [k], sat=0.07)                 # 다른 조작은 새 단계
+    eng.intent("cut", [k], exp=0.1)
+    assert len(eng.undo_stack) == n0 + 2
+    eng.intent("cut", [k], reset=True)
+
+
+def test_state_keys_do_not_collide():
+    """컷 상태의 키가 두 번 쓰이지 않는다 (나중 것이 앞 것을 덮어 정보가 사라진다)."""
+    import ast
+    src = (Path(__file__).resolve().parents[1] / "balance" / "core.py").read_text(encoding="utf-8")
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Dict):
+            ks = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+            dup = {k for k in ks if ks.count(k) > 1}
+            assert not dup, f"line {node.lineno}: {dup}"
+
+
+def test_tc_to_frames_roundtrip():
+    from balance.resolve.api import tc_to_frames
+    for fps, drop in ((24.0, False), (25.0, False), (29.97, True), (59.94, True), (30.0, False)):
+        for f in (0, 1, 1799, 1800, 17982, 107892, 86400 * 2 + 17):
+            assert tc_to_frames(frames_to_tc(f, fps, drop), fps) == f, (fps, drop, f)
+    assert tc_to_frames("garbage", 24) is None
+
+
+def test_follow_resolve_playhead(eng):
+    """Resolve 에서 재생헤드를 옮기면 그 컷이 state.playhead 로 나온다. ShotBalance 가 옮긴 것은 다시 알리지 않는다."""
+    settle(eng)
+    tl = eng.session._timeline
+    a, b = eng.cuts[1], eng.cuts[4]
+    eng._ph_cut = None
+    eng._poll_playhead()                                  # 처음 본 자리는 조용히 기록만
+    seq = eng.playhead["seq"]
+    tl.SetCurrentTimecode(frames_to_tc(b["start"] + 1, eng.session._fps))   # 사용자가 Resolve 에서 옮김
+    eng._poll_playhead()
+    assert eng.playhead == {"id": b["id"], "seq": seq + 1}
+    assert eng.state()["playhead"]["id"] == b["id"]
+    eng._poll_playhead()                                  # 같은 자리: 다시 알리지 않는다
+    assert eng.playhead["seq"] == seq + 1
+    eng.goto(a["id"])                                     # ShotBalance 에서 고름 → Resolve 가 따라옴
+    settle(eng)
+    eng._poll_playhead()
+    assert eng.playhead["seq"] == seq + 1
+    eng.set_settings(follow_playhead=False)
+    with eng.lock:
+        eng._goto_at = 0
+    tl.SetCurrentTimecode(frames_to_tc(b["start"] + 1, eng.session._fps))
+    eng._playhead_tick()
+    settle(eng)
+    assert eng.playhead["seq"] == seq + 1
+    eng.set_settings(follow_playhead=True)
+
+
+def test_skin_report_and_fix(eng):
+    """같은 그룹 안의 같은 인물 피부: WB 를 일부러 틀면 그만큼 보고하고, 피부톤 맞추기가 되돌린다."""
+    if not any(c["analyzed"] for c in eng.state()["cuts"]):
+        eng.analyze()
+        wait(lambda: eng.job is not None or any(c["analyzed"] for c in eng.state()["cuts"]), 20)
+        wait(lambda: eng.job is None)
+    st = eng.state()
+    c = next(c for c in st["cuts"] if c["skin"] and not c["locked"] and not c["is_ref"] and abs(c["skin"]["temp"]) < 0.3
+             and abs(c["skin"]["tint"]) < 0.3 and c["skin"]["people"] >= 1)
+    k = c["key"]
+    t0, n0 = c["intent"]["temp"], c["intent"]["tint"]
+    eng.intent("cut", keys=[k], temp=5, tint=-3)
+    s = next(x for x in eng.state()["cuts"] if x["key"] == k)["skin"]
+    sat = next(x for x in eng.state()["cuts"] if x["key"] == k)["total"]["sat"]
+    assert s["flag"] and abs(s["temp"] - 5 * sat - c["skin"]["temp"]) < 0.15 and abs(s["tint"] + 3 * sat - c["skin"]["tint"]) < 0.15
+    eng.skin_fix([k])
+    after = next(x for x in eng.state()["cuts"] if x["key"] == k)
+    assert abs(after["skin"]["temp"]) < 0.3 and abs(after["skin"]["tint"]) < 0.3 and not after["skin"]["flag"]
+    assert abs(after["intent"]["temp"] - t0) < 0.35 and abs(after["intent"]["tint"] - n0) < 0.35
+    # 색 조명이 걸린 컷 · 피부로 보기 어려운 얼굴은 비교하지 않는다
+    assert all(not (x["auto"] and {"light_color", "light_on_skin"} & set(x["auto"].get("notes") or [])) or x["skin"] is None
+               for x in eng.state()["cuts"])
+    eng.undo(); eng.undo()
+    back = next(x for x in eng.state()["cuts"] if x["key"] == k)
+    assert abs(back["intent"]["temp"] - t0) < 1e-6 and abs(back["intent"]["tint"] - n0) < 1e-6
+
+
+def test_skin_fix_converges_when_neighbours_move_too(eng):
+    """컷 경계 잇기 그룹에서 이웃한 두 컷을 함께 맞추면 서로의 기준이 움직인다: 되풀이해서 둘 다 맞아야 한다."""
+    if not any(c["analyzed"] for c in eng.state()["cuts"]):
+        eng.analyze()
+        wait(lambda: eng.job is not None or any(c["analyzed"] for c in eng.state()["cuts"]), 20)
+        wait(lambda: eng.job is None)
+    st = eng.state()
+    gid = max(st["groups"], key=lambda g: sum(1 for c in st["cuts"] if c["group"] == g["id"] and c["skin"]))["id"]
+    eng.update_group(gid, method="edge")
+    wait(lambda: eng.job is None)
+    cuts = [c for c in eng.state()["cuts"] if c["group"] == gid and c["skin"] and not c["locked"]]
+    assert len(cuts) >= 3
+    a, b = cuts[1], cuts[2]
+    eng.intent("cut", keys=[a["key"]], temp=6)
+    eng.intent("cut", keys=[b["key"]], temp=-6)
+    rep = {c["key"]: c["skin"] for c in eng.state()["cuts"]}
+    assert rep[a["key"]]["flag"] and rep[b["key"]]["flag"]
+    eng.skin_fix([a["key"], b["key"]])
+    rep = {c["key"]: c["skin"] for c in eng.state()["cuts"]}
+    assert abs(rep[a["key"]]["temp"]) < 1.0 and abs(rep[b["key"]]["temp"]) < 1.0, (rep[a["key"]], rep[b["key"]])
+    for _ in range(3):
+        eng.undo()
+    eng.update_group(gid, method="level")
+    wait(lambda: eng.job is None)

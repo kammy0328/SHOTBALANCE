@@ -94,9 +94,13 @@ def _actions(engine: Engine, quit_cb):
                                           (float(d["floor"]) if d.get("floor") is not None else None)),
         "shadow": lambda d: engine.shadow(str(d.get("action", "run")), d.get("keys"), str(d.get("strength", "mid")),
                                           float(d.get("top", 0.30))),
+        "fade": lambda d: engine.set_fade(d.get("keys"), d.get("fade"), d.get("change")),
         "trim/black": lambda d: engine.trim_black(d.get("keys"), float(d.get("delta", 0))),
+        "resolve/diagnose": lambda d: engine.diagnose(d.get("key")),
         "resolve/sync": lambda d: engine.sync(d.get("keys")),
         "resolve/check": lambda d: engine.check_sync(d.get("keys")),
+        "skin/fix": lambda d: engine.skin_fix(list(d.get("keys") or [])),
+        "split": lambda d: engine.split_cuts(d.get("ids"), bool(d.get("on", True))),
         "reset": lambda d: engine.reset_cuts(d.get("keys"), str(d.get("level", "values"))),
         "copy": lambda d: engine.copy_cut(str(d.get("key", ""))),
         "paste": lambda d: engine.paste_cut(d.get("keys"), str(d.get("mode", "result")), d.get("parts")),
@@ -263,6 +267,7 @@ class AppServer:
     def __init__(self, engine_factory, port: int = 0):
         self.hub = Hub()
         self.engine: Engine = engine_factory(self.hub.publish)
+        self.engine.has_viewer = lambda: bool(self.hub.count)
         self._quit = threading.Event()
         handler = make_handler(self.engine, self.hub, self._quit.set)
         self.httpd = _QuietServer(("127.0.0.1", port), handler)

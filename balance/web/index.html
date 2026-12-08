@@ -79,6 +79,7 @@
           <button data-v="after" class="is-on" title="보정 후 미리보기">보정 후</button>
           <button data-v="before" title="촬영본 그대로 (\ 누르고 있기)">촬영본</button>
         </div>
+        <button class="node-tg" id="tg-clip" title="클리핑 표시 (K): 블랙 바닥에 붙어 디테일이 뭉개진 곳은 파랑, 하이라이트가 잘린 곳은 빨강. 레터박스 띠는 빼고 봅니다" aria-pressed="false">클리핑</button>
         <div class="seg" id="seg-size" role="group" aria-label="썸네일 크기">
           <button data-v="s" title="작게">작게</button>
           <button data-v="m" class="is-on" title="보통">보통</button>
@@ -113,7 +114,28 @@
         </div>
       </div>
 
-      <section class="m-exposure">
+      <section class="m-scope" id="m-scope">
+        <div class="scope-bar">
+          <div class="seg seg-mini" id="seg-scopemode" role="group" aria-label="스코프">
+            <button data-v="off" title="스코프 숨기기">끄기</button>
+            <button data-v="wave" title="웨이브폼 (휘도)">파형</button>
+            <button data-v="parade" title="RGB 퍼레이드">퍼레이드</button>
+            <button data-v="vector" title="벡터스코프 (주황 선: 스킨톤 라인)">벡터</button>
+          </div>
+          <span class="scope-src" id="scope-src"></span>
+        </div>
+        <canvas class="scope-cv" id="scope-cv" aria-label="스코프"></canvas>
+        <div class="scope-stat" id="scope-stat"></div>
+      </section>
+
+      <div class="m-tabs" id="m-tabs" role="tablist" aria-label="조정 종류">
+        <button role="tab" data-tab="exp">노출 · WB<i></i></button>
+        <button role="tab" data-tab="tone">대비 · 채도<i></i></button>
+        <button role="tab" data-tab="fin">마감<i></i></button>
+        <button role="tab" data-tab="info">정보<i></i></button>
+      </div>
+
+      <section data-tab="exp" class="m-exposure">
         <div class="readout" id="readout" aria-live="polite">
           <span class="readout-val" id="readout-val">0</span>
           <span class="readout-unit">스톱</span>
@@ -130,7 +152,7 @@
         <div class="dial-hint"><span>한 번에 <b class="num"><span class="frac">1/3</span></b> 스톱</span><span>Shift <b class="num"><span class="frac">1/10</span></b></span><span>Ctrl <b class="num">1</b></span></div>
       </section>
 
-      <section class="m-layers" id="m-layers">
+      <section data-tab="exp" class="m-layers" id="m-layers">
         <div class="layer" id="layer-auto">
           <span class="layer-name">자동 매칭</span>
           <span class="layer-bar"><i></i></span>
@@ -159,7 +181,7 @@
         </div>
       </section>
 
-      <section class="m-wb">
+      <section data-tab="exp" class="m-wb">
         <div class="m-sub">
           <span>화이트밸런스</span>
           <button class="switch" id="sw-wb" role="switch" aria-checked="true" aria-label="자동 화이트밸런스 사용"><i></i></button>
@@ -179,9 +201,13 @@
           <button class="wb-half hm" data-tint="0.5" title="마젠타 쪽으로 (절반)"><i></i>마젠타</button>
         </div>
         <div class="wb-note" id="wb-note"></div>
+        <div class="skin-row" id="skin-row" hidden>
+          <span id="skin-text"></span>
+          <button class="tiny-btn" id="btn-skin" title="WB(따뜻함 · 마젠타)를 같은 인물의 다른 컷 쪽으로 차이만큼 옮깁니다. 밝기는 그대로 둡니다">피부톤 맞추기</button>
+        </div>
       </section>
 
-      <section class="m-sat" id="m-con">
+      <section data-tab="tone" class="m-sat" id="m-con">
         <div class="m-sub">
           <span>대비 <small class="m-hint">피벗 0.336 (18% 그레이)</small></span>
           <span class="sat-val num" id="con-val">100%</span>
@@ -195,7 +221,7 @@
         <div class="wb-note" id="con-note"></div>
       </section>
 
-      <section class="m-sat" id="m-sat">
+      <section data-tab="tone" class="m-sat" id="m-sat">
         <div class="m-sub">
           <span>채도</span>
           <span class="sat-val num" id="sat-val">100%</span>
@@ -210,7 +236,13 @@
         <div class="wb-note" id="sat-note"></div>
       </section>
 
-      <section class="m-adj" id="m-tb" hidden>
+      <section data-tab="fin" class="m-empty" id="m-fin-empty" hidden>
+        <p>마감 노드가 없습니다.</p>
+        <p class="dim">LOOK 뒤에 <b>TRIM</b>, LOOK 앞에 <b>ADJ</b> 노드를 만들면 블랙 레벨 · 필름 페이드 · 암부 디테일을 여기서 조정합니다.</p>
+        <button class="btn" data-do="node-guide">노드 구성 보기</button>
+      </section>
+
+      <section data-tab="fin" class="m-adj" id="m-tb" hidden>
         <div class="m-sub">
           <span>블랙 레벨 (TRIM) <small id="tb-scope"></small></span>
           <span class="sat-val num" id="tb-val"></span>
@@ -224,7 +256,27 @@
         <div class="wb-note" id="tb-note"></div>
       </section>
 
-      <section class="m-adj" id="m-adj" hidden>
+      <section data-tab="fin" class="m-adj" id="m-fade" hidden>
+        <div class="m-sub">
+          <span>필름 페이드 <small id="fd-scope"></small></span>
+          <span class="sat-val num" id="fd-val"></span>
+        </div>
+        <div class="steps steps-sm steps-4">
+          <button class="step" data-fd="off" title="페이드 끄기">끄기</button>
+          <button class="step" data-fd="print" title="약한 프린트: 바닥 +2%, 쿨 베이스, 화이트 96%, 섀도 채도 −20%">프린트</button>
+          <button class="step" data-fd="matte" title="매트: 바닥 +4%, 중성, 화이트 95%, 섀도 채도 −30%">매트</button>
+          <button class="step" data-fd="vintage" title="빈티지: 바닥 +6%, 웜 베이스, 화이트 93%, 섀도 채도 −40%">빈티지</button>
+        </div>
+        <div class="fd-rows">
+          <div class="fd-row"><span>바닥</span><button data-fc="fl" data-d="-1">−</button><b id="fd-fl">0%</b><button data-fc="fl" data-d="1">+</button></div>
+          <div class="fd-row"><span>화이트</span><button data-fc="fc" data-d="1">−</button><b id="fd-fc">100%</b><button data-fc="fc" data-d="-1">+</button></div>
+          <div class="fd-row"><span>섀도 채도</span><button data-fc="fs" data-d="1">−</button><b id="fd-fs">0%</b><button data-fc="fs" data-d="-1">+</button></div>
+          <div class="fd-row"><span>베이스 색</span><button data-fc="ft" data-d="-1" title="쿨(틸) 쪽으로">쿨</button><b id="fd-ft">중성</b><button data-fc="ft" data-d="1" title="웜 쪽으로">웜</button></div>
+        </div>
+        <div class="wb-note" id="fd-note"></div>
+      </section>
+
+      <section data-tab="fin" class="m-adj" id="m-adj" hidden>
         <div class="m-sub">
           <span>암부 디테일 <small id="adj-scope"></small></span>
           <span class="sat-val num" id="adj-val"></span>
@@ -244,7 +296,7 @@
         <button class="act" id="act-exclude" title="자동 매칭에서 빼기 (X)"><svg><use href="#i-ban"/></svg><span>매칭 제외</span></button>
       </section>
 
-      <section class="m-info" id="m-info">
+      <section data-tab="info" class="m-info" id="m-info">
         <label class="field">
           <span class="field-name">입력 색공간</span>
           <select id="sel-space"></select>
@@ -253,7 +305,7 @@
         <ul class="notes" id="notes"></ul>
       </section>
 
-      <section class="m-group" id="m-group" hidden>
+      <section data-tab="info" class="m-group" id="m-group" hidden>
         <label class="field">
           <span class="field-name">그룹 이름</span>
           <input type="text" id="g-name" maxlength="40" spellcheck="false">

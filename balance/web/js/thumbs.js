@@ -4,6 +4,8 @@
 // 조리개를 돌린 것처럼 밝기가 넘어가게 한다.
 // 상수는 balance/color/preview.py 와 같아야 한다.
 
+import { clipInfo, paintClip } from "./scope.js";
+
 const LO = -8, RANGE = 14, K = 1.495, G = 1.15;
 const PRE = new Float32Array(256);
 for (let v = 1; v < 256; v++) PRE[v] = 0.18 * Math.pow(2, (v / 255) * RANGE + LO);
@@ -22,6 +24,7 @@ const lutR = new Uint8Array(256), lutG = new Uint8Array(256), lutB = new Uint8Ar
 // 채도 미리보기: 로그(log2 선형)에서 색도를 sat 배 한다. balance/color/lut.py 의 saturate 와 같은 식이다.
 // (실제 연산은 DI 코드값에서 한다. DI 는 0.0733 코드 = 1 스톱이라 κ 를 그만큼 환산한다)
 const W0 = 0.25, W1 = 0.6, W2 = 0.15, KAP = 40 * 0.07329248;
+const L18 = Math.log2(0.18);
 const TN = 2048, TLO = -12, TRANGE = 20;
 const TONE = new Uint8Array(TN);
 for (let i = 0; i < TN; i++) TONE[i] = srgb8(Math.pow(1 - Math.exp(-K * Math.pow(2, TLO + (i / (TN - 1)) * TRANGE)), G));
@@ -54,6 +57,8 @@ export class Thumbs {
     this.items = new Map();       // id → item
     this.anim = new Set();
     this.raf = 0;
+    this.clip = false;            // 클리핑 표시 (블랙 바닥에 붙은 곳 · 하이라이트 클립)
+    this.onDraw = null;           // (id) => void: 썸네일을 다시 그렸을 때 (스코프 갱신용)
     this.io = "IntersectionObserver" in window
       ? new IntersectionObserver((es) => {
           for (const e of es) {
@@ -191,6 +196,34 @@ export class Thumbs {
     this._draw(it, true);
   }
 
+  /** 클리핑 표시를 켜고 끈다. 모든 썸네일을 다시 그린다. */
+  setClip(on) {
+    if (this.clip === !!on) return;
+    this.clip = !!on;
+    for (const it of this.items.values()) { it.dirty = true; if (it.visible) this._draw(it, true); }
+  }
+
+  /** 지금 그려진 그림 (클리핑 칠하기 전). 그리기를 미뤄 둔 썸네일이면 그린다. 없으면 null. */
+  pixels(id) {
+    const it = this.items.get(id);
+    if (!it || !it.src || !it.out) return null;
+    if (it.dirty) this._draw(it, true);
+    return { data: it.out.data, w: it.out.width, h: it.out.height };
+  }
+
+  _put(it) {
+    // 클리핑 표시는 트윈이 끝난 뒤에만 칠한다 (프레임마다 모든 썸네일을 다시 재면 버튼을 누를 때 끊긴다)
+    if (this.clip && !this.anim.has(it)) {
+      if (!it.ov || it.ov.width !== it.out.width || it.ov.height !== it.out.height) it.ov = it.ctx.createImageData(it.out.width, it.out.height);
+      paintClip(it.out.data, clipInfo(it.out.data, it.out.width, it.out.height), it.ov.data);
+      it.ctx.putImageData(it.ov, 0, 0);
+    } else {
+      it.ctx.putImageData(it.out, 0, 0);
+    }
+    it.dirty = false;
+    if (this.onDraw) this.onDraw(it.id);
+  }
+
   /** 게인 [r, g, b] 와 오프셋 [r, g, b] (선형. L' = gain·L + offset). animate 면 부드럽게 넘어간다. */
   setGain(id, gain, offset = [0, 0, 0], animate = true) {
     const it = this.items.get(id);
@@ -211,14 +244,32 @@ export class Thumbs {
     if (!this.raf) this.raf = requestAnimationFrame((t) => this._tick(t));
   }
 
-  /** 채도 배수와 밀도. 값이 바뀌면 다시 그린다 (트윈 없이). */
-  setLook(id, sat, den) {
+  /** 대비 · 채도 배수와 밀도. 값이 바뀌면 다시 그린다 (트윈 없이). 순서는 Resolve 의 MATCH LUT 와 같다: 대비 → 채도. */
+  setLook(id, sat, den, con = 1) {
     const it = this.items.get(id);
-    if (!it || (Math.abs(it.sat - sat) < 0.002 && it.den === den)) return;
+    if (!it || (Math.abs(it.sat - sat) < 0.002 && it.den === den && Math.abs((it.con || 1) - con) < 0.002)) return;
     it.sat = sat;
     it.den = den;
+    it.con = con;
     it.dirty = true;
     if (it.visible) this._draw(it);
+  }
+
+  /** TRIM(블랙 레벨 · 다듬기 · 필름 페이드)의 근사: 화면 신호에서 겹칠 3D LUT. url 이 없으면 끈다. */
+  setPost(id, url) {
+    const it = this.items.get(id);
+    if (!it || it.postUrl === url) return;
+    it.postUrl = url;
+    if (!url) { it.post = null; it.dirty = true; if (it.visible) this._draw(it); return; }
+    fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null)).then((buf) => {
+      if (!buf || it.postUrl !== url) return;
+      const b = new Uint8Array(buf), n = b[0], v = new Uint16Array(buf.slice(1));
+      const t = new Float32Array(v.length);
+      for (let i = 0; i < v.length; i++) t[i] = v[i] / 65535;
+      it.post = { n, t };
+      it.dirty = true;
+      if (it.visible) this._draw(it);
+    }).catch(() => {});
   }
 
   _tick(now) {
@@ -231,8 +282,8 @@ export class Thumbs {
         it.cur[c] = it.from[c] * Math.pow(it.to[c] / it.from[c], e);
         it.cur[c + 3] = it.from[c + 3] + (it.to[c + 3] - it.from[c + 3]) * e;
       }
+      if (p >= 1) this.anim.delete(it);        // 마지막 프레임은 트윈이 끝난 것으로 그린다 (클리핑 표시)
       this._draw(it, true);
-      if (p >= 1) this.anim.delete(it);
     }
     if (this.anim.size) this.raf = requestAnimationFrame((t) => this._tick(t));
   }
@@ -244,12 +295,12 @@ export class Thumbs {
     // (LUT 를 못 받았으면 훑어보는 프레임은 ShotBalance 의 보정으로 그린다)
     if ((it.raw && !it.main) || it.scrubRaw) {
       it.out.data.set(it.src);
-      it.ctx.putImageData(it.out, 0, 0);
-      it.dirty = false;
+      this._put(it);
       return;
     }
     const s = it.src, o = it.out.data, c = it.cur;
-    if (Math.abs(it.sat - 1) < 0.004) {
+    const con = it.con || 1;
+    if (Math.abs(it.sat - 1) < 0.004 && Math.abs(con - 1) < 0.004) {
       buildLut(c[0], c[3], lutR); buildLut(c[1], c[4], lutG); buildLut(c[2], c[5], lutB);
       for (let i = 0, n = s.length; i < n; i += 4) {
         o[i] = lutR[s[i]]; o[i + 1] = lutG[s[i + 1]]; o[i + 2] = lutB[s[i + 2]]; o[i + 3] = 255;
@@ -257,9 +308,14 @@ export class Thumbs {
     } else {
       const sat = it.sat, den = it.den;
       for (let i = 0, n = s.length; i < n; i += 4) {
-        const lr = Math.log2(Math.max(PRE[s[i]] * c[0] + c[3], 1e-5));
-        const lg = Math.log2(Math.max(PRE[s[i + 1]] * c[1] + c[4], 1e-5));
-        const lb = Math.log2(Math.max(PRE[s[i + 2]] * c[2] + c[5], 1e-5));
+        let lr = Math.log2(Math.max(PRE[s[i]] * c[0] + c[3], 1e-5));
+        let lg = Math.log2(Math.max(PRE[s[i + 1]] * c[1] + c[4], 1e-5));
+        let lb = Math.log2(Math.max(PRE[s[i + 2]] * c[2] + c[5], 1e-5));
+        if (con !== 1) {
+          // 대비: 로그에서 18% 그레이를 기준으로 밝기만 (세 채널에 같은 양). lut.py 의 contrast 와 같은 식 (DI 는 로그2 에 비례)
+          const d = (con - 1) * (W0 * lr + W1 * lg + W2 * lb - L18);
+          lr += d; lg += d; lb += d;
+        }
         const mean = W0 * lr + W1 * lg + W2 * lb;
         let p = mean;
         if (den > 0) {
@@ -270,7 +326,7 @@ export class Thumbs {
         o[i] = tone(p + sat * (lr - p)); o[i + 1] = tone(p + sat * (lg - p)); o[i + 2] = tone(p + sat * (lb - p)); o[i + 3] = 255;
       }
     }
-    it.ctx.putImageData(it.out, 0, 0);
-    it.dirty = false;
+    if (it.post && !it.raw) o.set(applyLut3(it.post, o));
+    this._put(it);
   }
 }
