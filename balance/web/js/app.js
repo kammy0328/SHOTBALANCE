@@ -1,5 +1,6 @@
 import { createApi } from "./api.js";
 import { Thumbs } from "./thumbs.js";
+import { clipInfo, drawScope } from "./scope.js";
 import * as F from "./format.js";
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -20,6 +21,11 @@ const ui = {
 };
 let api;
 const thumbs = new Thumbs();
+const stored = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
+const keep = (k, v) => { try { localStorage.setItem(k, v); } catch { /* 저장 못 해도 동작은 같다 */ } };
+ui.scopeMode = ["off", "wave", "parade", "vector"].includes(stored("sb.scope", "wave")) ? stored("sb.scope", "wave") : "wave";
+ui.clip = stored("sb.clip", "0") === "1";
+thumbs.setClip(ui.clip);
 const app = $("#app");
 
 /* ────────────────────────────────────────────────────── 상태 */
@@ -66,6 +72,20 @@ function apply(st) {
   for (const id of [...ui.sel]) if (!ui.byId.has(id)) ui.sel.delete(id);
   if (ui.filter !== "all" && ui.filter !== "none" && !ui.groups.has(ui.filter)) ui.filter = "all";
   if (ui.filter === "none" && !st.cuts.some((c) => !c.group)) ui.filter = "all";
+  // Resolve 에서 재생헤드를 옮겼다: 그 컷을 고른다 (Resolve 로 다시 보내지 않는다)
+  const ph = st.playhead, follow = ph && ui.phSeq != null && ph.seq !== ui.phSeq && ph.id && ui.byId.has(ph.id) && !ui.pop && !ui.menu;
+  if (ph) ui.phSeq = ph.seq;
+  if (follow && !(ui.sel.size === 1 && ui.sel.has(ph.id))) {
+    const c = ui.byId.get(ph.id);
+    if (!inFilter(c)) { ui.filter = "all"; ui.railSig = ""; }
+    ui.sel = new Set([ph.id]);
+    ui.anchor = ph.id;
+    ui.edge = null;
+    clearTimeout(gotoTimer);
+    render();
+    requestAnimationFrame(() => ui.cards.get(ph.id)?.el.scrollIntoView({ block: "nearest", behavior: "smooth" }));
+    return;
+  }
   render();
 }
 
@@ -98,6 +118,7 @@ function render() {
   renderWedge();
   renderMeter();
   renderAdj();
+  queueScope();
   if (!ui.entered && ui.st.cuts.length) {
     ui.entered = true;
     app.classList.add("is-entering");
@@ -394,6 +415,7 @@ function renderGrid() {
     else if (c.sync === "pending" && !ui.st.settings.auto_apply) tags.push(["i-unlink", "", "아직 Resolve 에 쓰지 않은 값"]);
     if (c.shared > 1) tags.push(["i-layers", "", `같은 소스 구간을 ${c.shared}컷이 함께 씁니다: 값도 함께 바뀝니다. 우클릭 → 이 컷만 따로 보정`]);
     if (c.split) tags.push(["i-unlink", "", "같은 소스 구간이지만 이 컷만 따로 보정합니다. 우클릭 → 다시 함께 보정"]);
+    if (c.skin && c.skin.flag) tags.push(["i-ring", "t-warn", `피부톤: ${skinText(c.skin)} (${SKIN_BASIS[c.skin.basis] || ""}). 노출 · WB 탭 → 피부톤 맞추기`]);
     if (c.locked) tags.push(["i-lock", "", "잠금"]);
     if (c.kind && F.KIND_ICON[c.kind]) tags.push([F.KIND_ICON[c.kind], "", F.KIND_LABEL[c.kind]]);
     if (c.fade && (c.fade.in || c.fade.out)) tags.push(["i-ramp", "", c.fade.in && c.fade.out ? "페이드 인 · 아웃" : c.fade.in ? "페이드 인" : "페이드 아웃"]);
@@ -756,6 +778,7 @@ function renderMeter() {
     wn += `<span>${wn ? "/ " : ""}의도 ${parts.join(", ")}</span>`;
   }
   $("#wb-note").innerHTML = wn;
+  renderSkin(groupMode);
 
   // 채도
   let sv = 1, sMixed = false;
@@ -1203,10 +1226,10 @@ function renderFade() {
   if (sec.hidden) return;
   const keys = tbKeys(), cuts = st.cuts.filter((c) => keys.includes(c.key));
   $("#fd-scope").textContent = m === "group" ? `그룹 ${keys.length}컷` : keys.length > 1 ? `${keys.length}컷` : "";
-  const sig = (c) => JSON.stringify(c.fade || null), same = new Set(cuts.map(sig)).size <= 1;
-  const f = (cuts[0] && cuts[0].fade) || { fl: 0, ft: 0, fc: 0, fs: 0 };
+  const sig = (c) => JSON.stringify(c.film_fade || null), same = new Set(cuts.map(sig)).size <= 1;
+  const f = (cuts[0] && cuts[0].film_fade) || { fl: 0, ft: 0, fc: 0, fs: 0 };
   const PRE = { print: { fl: 4, ft: -1, fc: 8, fs: 4 }, matte: { fl: 8, ft: 0, fc: 10, fs: 6 }, vintage: { fl: 12, ft: 1, fc: 14, fs: 8 } };
-  const name = !same ? "컷마다 다름" : !cuts[0] || !cuts[0].fade ? "꺼짐" : (Object.entries(PRE).find(([, v]) => JSON.stringify(v) === JSON.stringify({ fl: f.fl, ft: f.ft, fc: f.fc, fs: f.fs })) || ["직접"])[0];
+  const name = !same ? "컷마다 다름" : !cuts[0] || !cuts[0].film_fade ? "꺼짐" : (Object.entries(PRE).find(([, v]) => JSON.stringify(v) === JSON.stringify({ fl: f.fl, ft: f.ft, fc: f.fc, fs: f.fs })) || ["직접"])[0];
   $("#fd-val").textContent = { print: "프린트", matte: "매트", vintage: "빈티지" }[name] || name;
   $("#fd-fl").textContent = `+${(f.fl * 0.5).toFixed(1)}%`;
   $("#fd-fc").textContent = `${(100 - f.fc * 0.5).toFixed(1)}%`;
@@ -1217,6 +1240,78 @@ function renderFade() {
     : `LOOK 뒤 ${st.settings.trim_label} 노드에 같은 곡선으로 겁니다 (스틸을 재지 않음). 미드톤은 그대로. ${m === "group" ? "그룹의 모든 컷에" : "고른 컷에"}`;
 }
 /* 오른쪽 패널 탭: 노출 · WB / 대비 · 채도 / 마감 / 정보. 값이 들어 있는 탭에는 점을 찍는다 */
+// 미니 스코프: 고른 컷(없으면 그룹의 기준 컷)의 썸네일을 그대로 읽는다
+let scopeRaf = 0;
+function scopeCut() {
+  if (!ui.st) return null;
+  if (ui.sel.size) return ui.byId.get(ui.anchor && ui.sel.has(ui.anchor) ? ui.anchor : [...ui.sel][0]) || null;
+  const g = activeGroup();
+  return g && g.ref ? ui.st.cuts.find((c) => c.key === g.ref && c.group === g.id) || null : null;
+}
+function queueScope() { if (!scopeRaf) scopeRaf = requestAnimationFrame(() => { scopeRaf = 0; renderScope(); }); }
+const pct = (v) => (v <= 0 ? "0%" : v < 0.001 ? "0.1% 미만" : `${(v * 100).toFixed(1)}%`);
+function renderScope() {
+  const sec = $("#m-scope");
+  if (!sec || !ui.st) return;
+  $$("#seg-scopemode button").forEach((b) => b.classList.toggle("is-on", b.dataset.v === ui.scopeMode));
+  sec.classList.toggle("is-off", ui.scopeMode === "off");
+  if (ui.scopeMode === "off" || $("#meter-body").hidden) return;
+  const c = scopeCut();
+  const px = c ? thumbs.pixels(c.id) : null;
+  const useR = !!(c && ui.src === "resolve" && c.rthumb && !c.rthumb.stale && !ui.compare);
+  const floor = useR && ui.st.finish && ui.st.finish.floor != null ? ui.st.finish.floor : null;
+  drawScope($("#scope-cv"), px, ui.scopeMode, floor);
+  $("#scope-src").textContent = !c ? "" : `${F.pad2(c.index)} · ${ui.compare ? "촬영본" : useR ? "Resolve 화면" : "미리보기"}`;
+  $("#scope-src").title = useR ? "Resolve 에서 받은 그레이딩된 화면입니다. 눈금이 출력 신호(%)와 같습니다"
+    : "ShotBalance 가 원본에 값을 입혀 그린 미리보기입니다. LOOK 이 빠져 있어 눈금은 참고용입니다. 썸네일을 'Resolve 화면' 으로 바꾸면 출력 신호로 봅니다";
+  const stat = $("#scope-stat");
+  if (!px) { stat.textContent = c ? "썸네일을 불러오는 중" : "컷을 고르면 보입니다"; return; }
+  const ci = clipInfo(px.data, px.w, px.h);
+  stat.innerHTML = `<span class="${ci.low >= 0.05 ? "is-low" : ""}" title="블랙 바닥에서 2코드값 안에 붙은 픽셀. 디테일이 뭉개진 곳입니다 (레터박스 띠 제외)"><i class="sw-low"></i>바닥에 붙음 ${pct(ci.low)}</span>`
+    + `<span class="${ci.high >= 0.01 ? "is-high" : ""}" title="한 채널이라도 끝까지 찬 픽셀"><i class="sw-high"></i>클립 ${pct(ci.high)}</span>`
+    + (useR ? `<span title="화면에서 가장 어두운 0.2% 의 밝기">바닥 ${(ci.floor * 100).toFixed(1)}%</span>` : "");
+}
+thumbs.onDraw = (id) => { if (ui.scopeMode !== "off") { const c = scopeCut(); if (c && c.id === id) queueScope(); } };
+function setClip(on) {
+  ui.clip = !!on;
+  keep("sb.clip", ui.clip ? "1" : "0");
+  thumbs.setClip(ui.clip);
+  const b = $("#tg-clip");
+  if (b) { b.classList.toggle("is-on", ui.clip); b.setAttribute("aria-pressed", String(ui.clip)); }
+}
+
+// 같은 인물 피부톤: 그룹 안의 같은 인물과 WB 버튼 칸 수로 얼마나 다른지
+const SKIN_BASIS = { ref: "기준 컷의 같은 인물과 비교", median: "같은 그룹의 같은 인물과 비교", edge: "앞뒤 컷의 같은 인물과 비교", mixed: "같은 그룹의 같은 인물과 비교" };
+function skinText(s) {
+  const p = [];
+  if (Math.abs(s.temp) >= 0.3) p.push(`${s.temp > 0 ? "따뜻함" : "차가움"} ${Math.abs(s.temp).toFixed(1)}칸`);
+  if (Math.abs(s.tint) >= 0.3) p.push(`${s.tint > 0 ? "마젠타" : "그린"} ${Math.abs(s.tint).toFixed(1)}칸`);
+  if (Math.abs(s.exp) >= 0.15) p.push(`밝기 ${s.exp > 0 ? "+" : "−"}${Math.abs(s.exp).toFixed(1)}스톱`);
+  return p.length ? p.join(", ") : "거의 같음";
+}
+const skinFixable = (c) => c.skin && !c.locked && Math.max(Math.abs(c.skin.temp), Math.abs(c.skin.tint)) >= 0.5;
+function renderSkin(groupMode) {
+  const row = $("#skin-row");
+  if (!row) return;
+  const cuts = groupMode ? ui.st.cuts.filter((c) => activeGroup() && c.group === activeGroup().id) : selCuts();
+  const withSkin = cuts.filter((c) => c.skin);
+  row.hidden = !withSkin.length;
+  if (!withSkin.length) return;
+  const fix = withSkin.filter(skinFixable);
+  if (withSkin.length === 1 && !groupMode) {
+    const s = withSkin[0].skin;
+    $("#skin-text").innerHTML = `<b class="${s.flag ? "is-warn" : ""}">피부톤 ${F.esc(skinText(s))}</b><small>${SKIN_BASIS[s.basis] || ""}</small>`;
+  } else {
+    const flagged = withSkin.filter((c) => c.skin.flag).length;
+    $("#skin-text").innerHTML = flagged ? `<b class="is-warn">피부톤이 같은 인물과 다른 컷 ${flagged}개</b><small>${withSkin.length}컷 중 · WB 2칸 이상</small>`
+      : `<b>피부톤이 같은 인물과 비슷합니다</b><small>${withSkin.length}컷</small>`;
+  }
+  const b = $("#btn-skin");
+  b.disabled = !fix.length;
+  b.textContent = fix.length > 1 ? `피부톤 맞추기 (${fix.length}컷)` : "피부톤 맞추기";
+  b.onclick = () => act("skin/fix", { keys: [...new Set(fix.map((c) => c.key))] });
+}
+
 function renderTabs() {
   const body = $("#meter-body");
   if (!body) return;
@@ -1229,7 +1324,7 @@ function renderTabs() {
     exp: cuts.some((c) => Math.abs((c.intent || {}).exp || 0) > 1e-4 || Math.abs((c.intent || {}).temp || 0) > 1e-4 || Math.abs((c.intent || {}).tint || 0) > 1e-4)
       || Math.abs(gi.exp || 0) > 1e-4 || Math.abs(gi.temp || 0) > 1e-4 || Math.abs(gi.tint || 0) > 1e-4,
     tone: cuts.some((c) => Math.abs((c.total.con || 1) - 1) > 0.004 || Math.abs((c.intent || {}).sat || 0) > 1e-4) || Math.abs(gi.con || 0) > 1e-4 || Math.abs(gi.sat || 0) > 1e-4,
-    fin: cuts.some((c) => c.trim || c.adj || c.fade),
+    fin: cuts.some((c) => c.trim || c.adj || c.film_fade),
     info: false,
   };
   $$("#m-tabs button").forEach((b) => {
@@ -1408,6 +1503,7 @@ function settingsPop() {
       <input type="text" data-set="match_label" value="${F.esc(s.match_label)}" maxlength="40" spellcheck="false" style="width:110px"></label>
     <div class="pop-row"><span>신뢰도 낮은 값도 적용<small>끄면 제안만 하고 사람이 고릅니다</small></span>${sw("apply_low", s.apply_low)}</div>
     <div class="pop-row"><span>컷을 고르면 Resolve 재생헤드 이동</span>${sw("follow_selection", s.follow_selection)}</div>
+    <div class="pop-row"><span>Resolve 에서 재생헤드를 옮기면 그 컷 고르기</span>${sw("follow_playhead", s.follow_playhead)}</div>
     <label class="pop-row"><span>로그 소스 기본 입력<small>Resolve 에 입력 색공간이 지정돼 있지 않을 때</small></span>
       <select data-set="default_log">${logs.map((x) => `<option value="${x.id}">${F.esc(x.label)}</option>`).join("")}</select></label>
     <div class="pop-sep"></div>
@@ -1589,6 +1685,7 @@ function helpPop() {
     ${row(["0"], "의도 값 지우기")}
     ${row(["A"], "자동 매칭")}
     ${row(["B"], "경계 리뷰: 컷이 바뀌는 지점의 앞뒤 프레임 보기")}
+    ${row(["K"], "클리핑 표시: 블랙 바닥에 붙은 곳 파랑, 하이라이트 클립 빨강")}
     ${row(["\\"], "누르고 있는 동안 촬영본 보기")}
     ${row(["Ctrl", "Z"], "되돌리기. Shift 를 더하면 다시 실행")}
     ${row(["Ctrl", "C"], "고른 컷의 값 복사 (Mac 은 ⌘)")}
@@ -1764,6 +1861,15 @@ function wire() {
 
   // 보기 옵션
   const redraw = () => (ui.view === "edge" ? renderPairs() : renderGrid());
+  $("#seg-scopemode").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    ui.scopeMode = b.dataset.v;
+    keep("sb.scope", ui.scopeMode);
+    renderScope();
+  });
+  $("#tg-clip").addEventListener("click", () => setClip(!ui.clip));
+  setClip(ui.clip);
+  if ("ResizeObserver" in window) new ResizeObserver(() => queueScope()).observe($("#scope-cv"));
   $("#seg-compare").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
     ui.compare = b.dataset.v === "before";
@@ -1929,6 +2035,7 @@ function wire() {
       case "x": return toggleFlag("excluded");
       case "g": return newGroup();
       case "b": return setView(ui.view === "edge" ? "cut" : "edge");
+      case "k": return setClip(!ui.clip);
       case "0": return intent({ reset: true });
       case "a": return ui.st.job ? null : act("analyze", {});
     }

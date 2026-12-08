@@ -337,6 +337,7 @@ export class DemoApi {
       case "nodes": case "nodes/auto": case "group/export": this.toast("미리보기에서는 Resolve 가 없어 노드와 그룹을 바꾸지 않습니다"); break;
       case "analyze/all": this.toast("미리보기에서는 분석하지 않습니다"); break;
       case "check": this.toast("미리보기에서는 Resolve 가 없어 노드를 점검하지 않습니다"); break;
+      case "skin/fix": this.toast("미리보기에서는 피부톤을 맞추지 않습니다. 앱에서는 같은 인물의 다른 컷 쪽으로 WB 를 옮깁니다"); break;
       case "rescan": case "goto": break;
       default: return { ok: false, error: "unknown action" };
     }

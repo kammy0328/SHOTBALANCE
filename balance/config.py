@@ -93,6 +93,7 @@ DEFAULT_SETTINGS = {
     "default_log": "slog3_sgamut3cine",
     "default_display": "rec709_g24",
     "follow_selection": True,          # 컷을 고르면 Resolve 재생헤드도 이동
+    "follow_playhead": True,           # Resolve 에서 재생헤드를 옮기면 그 컷을 고른다
 }
 
 EXP_STEP = 1.0 / 3.0          # 기본 버튼 한 번

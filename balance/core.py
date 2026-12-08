@@ -32,6 +32,12 @@ from .store import ProjectStore, new_cut, new_intent
 UNDO_DEPTH = 60
 
 
+PLAYHEAD_POLL = 0.7        # Resolve 재생헤드를 읽는 간격 (초)
+SKIN_MIN_Q = 0.25          # 피부톤 비교에 쓰는 얼굴의 최소 품질 (매칭과 같은 기준)
+SKIN_FLAG = 2.0            # 같은 인물 피부가 WB 버튼 이만큼 다르면 카드에 표시
+SKIN_MIN_FIX = 0.5         # 이보다 작은 차이는 맞추지 않는다 (얼굴 측정의 흔들림)
+
+
 class Worker(threading.Thread):
     """작업을 순서대로 처리하는 단일 스레드. Resolve 호출은 전부 여기서 한다."""
 
@@ -112,12 +118,22 @@ class Engine:
         self.n_workers = workers or int(np.clip((os.cpu_count() or 4) // 2, 1, 4))
         self._flush_timer: threading.Timer | None = None
         self._apply_pending = False
+        # Resolve 재생헤드 따라가기: 재생헤드 아래 컷이 바뀌면 UI 가 그 컷을 고른다
+        self.has_viewer: Callable[[], bool] = lambda: True     # 서버가 UI 가 붙어 있는지 알려 준다
+        self.playhead = {"id": None, "seq": 0}
+        self._ph_cut: str | None = None            # 마지막으로 본 재생헤드 아래 컷 (None: 다음 번은 조용히 기록만)
+        self._goto_cut: str | None = None          # ShotBalance 가 재생헤드를 옮겨 놓은 컷
+        self._goto_at = 0.0
+        self._ph_stop = threading.Event()
+        threading.Thread(target=self._playhead_loop, name="playhead", daemon=True).start()
 
     # ============================================================ 이벤트/저장
     def _bump(self, save: bool = True) -> None:
         with self.lock:
             self.version += 1
             v = self.version
+            if self.job is not None:
+                self._ph_cut = None                 # 작업이 재생헤드를 옮긴다: 끝난 뒤 그 자리는 사용자가 고른 것이 아니다
             if save and self.store is not None:
                 self.store.touch()
                 if self._flush_timer is not None:
@@ -621,7 +637,39 @@ class Engine:
     def goto(self, cut_id: str, at_start: bool = False) -> None:
         """재생헤드를 컷 가운데로, at_start 면 컷이 시작하는 프레임(경계)으로."""
         if self.session is not None and self.store is not None and self.store.settings["follow_selection"]:
+            self._goto_cut, self._goto_at = cut_id, time.time()
             self.rworker.submit(self.session.goto, cut_id, at_start)
+
+    # ============================================================ Resolve 재생헤드 따라가기
+    def _playhead_loop(self) -> None:
+        while not self._ph_stop.wait(PLAYHEAD_POLL):
+            try:
+                self._playhead_tick()
+            except Exception as e:  # noqa: BLE001
+                print(f"[playhead] {type(e).__name__}: {e}")
+
+    def _playhead_tick(self) -> None:
+        with self.lock:
+            if self.session is None or self.store is None or not self.store.settings.get("follow_playhead", True):
+                return
+            if self.job is not None or self.conn.get("status") not in ("connected", "demo"):
+                self._ph_cut = None                 # 작업이 재생헤드를 옮긴다: 끝난 뒤 그 자리는 고른 것으로 치지 않는다
+                return
+            if not self.rworker.q.empty() or time.time() - self._goto_at < 1.0 or not self.has_viewer():
+                return
+        self.rworker.submit(self._poll_playhead)
+
+    def _poll_playhead(self) -> None:
+        cid = self.session.current_cut() if self.session is not None else None
+        with self.lock:
+            if cid is None or self.job is not None or cid == self._ph_cut:
+                return
+            first, self._ph_cut = self._ph_cut is None, cid
+            if first or cid == self._goto_cut or not any(c["id"] == cid for c in self.cuts):
+                return
+            self._goto_cut = None
+            self.playhead = {"id": cid, "seq": self.playhead["seq"] + 1}
+        self._bump(save=False)
 
     # ============================================================ 노드 점검
     def check_node(self, key: str) -> None:
@@ -2259,6 +2307,99 @@ class Engine:
         self._bump()
         self._schedule_apply()
 
+    # ============================================================ 같은 인물 피부톤
+    def _skin_face(self, k: str, faces: list, fi: int, t: dict) -> tuple | None:
+        """얼굴 하나의 피부색이 EXPOSURE · 채도를 지난 뒤 어디에 있는지: (따뜻함, 마젠타 [WB 버튼 칸], 밝기 [스톱])."""
+        if fi >= len(faces):
+            return None
+        f = faces[fi]
+        rgb = np.asarray(f.get("rgb") or [0, 0, 0], np.float64)
+        if f.get("quality", 0) < SKIN_MIN_Q or np.any(rgb <= 0) or f.get("clip", 0) >= 0.4:
+            return None
+        rg, bg = np.log2(rgb[0] / rgb[1]), np.log2(rgb[2] / rgb[1])
+        if not (-0.2 <= rg <= 1.8 and -2.0 <= bg <= 0.4):        # 피부로 보기 어려운 색 (잘못 찾은 얼굴, 그래픽)
+            return None
+        lin = np.maximum(np.asarray(t["slope"], np.float64) * rgb + np.asarray(t["offset"], np.float64), 1e-6)
+        lg = np.log2(lin)
+        m = float(lg @ EXPOSURE_W.astype(np.float64))
+        lg = m + float(t["sat"]) * (lg - m)                      # 채도는 휘도를 두고 색도만 늘린다 (MATCH 노드)
+        k_ = config.WB_STEP
+        return ((lg[0] - lg[2]) / (2 * k_), ((lg[0] + lg[2]) / 2 - lg[1]) / (1.5 * k_),
+                float(np.log2(max(float(lin @ EXPOSURE_W.astype(np.float64)), 1e-9))))
+
+    def _skin_report(self) -> dict[str, dict]:
+        """그룹 안에서 같은 인물의 피부가 다른 컷과 얼마나 다른지 (컷 키 → 보고).
+        전체를 같게: 기준 컷에 그 인물이 있으면 기준 컷과, 없으면 다른 컷들의 중앙값과.
+        컷 경계 잇기: 그 인물이 나오는 바로 앞 · 뒤 컷과 (조명이 계속 변하는 그룹이라 멀리 있는 컷과 비교하지 않는다)."""
+        out: dict[str, dict] = {}
+        for gid, g in self.store.groups.items():
+            keys = self._group_keys(gid)
+            rows: dict[str, dict] = {}
+            for k in keys:
+                c = self.store.cuts.get(k) or {}
+                ppl = (c.get("auto") or {}).get("people") or []
+                a = self._analysis(k)
+                # 피부에 색 조명이 걸린 컷은 피부색이 조명색이다: 비교하지 않는다 (매칭도 그 컷의 스킨을 믿지 않는다)
+                if not ppl or a is None or self._is_stale(k) or c.get("excluded") or \
+                        {"light_color", "light_on_skin"} & set((c.get("auto") or {}).get("notes") or []):
+                    continue
+                t = self.total(k)
+                faces = a.get("faces") or []
+                for fi, pid in ppl:
+                    v = self._skin_face(k, faces, int(fi), t)
+                    if v is not None and pid not in rows.setdefault(k, {}):
+                        rows[k][pid] = v
+            order = [k for k in keys if rows.get(k)]
+            edge = g.get("method") == "edge"
+            ref = g.get("ref") if not edge and g.get("ref") in rows else None
+            for i, k in enumerate(order):
+                if k == ref:
+                    continue
+                ds, basis = [], set()
+                for pid, v in rows[k].items():
+                    if edge:
+                        refs = [rows[o][pid] for o in (next((o for o in reversed(order[:i]) if pid in rows[o]), None),
+                                                       next((o for o in order[i + 1:] if pid in rows[o]), None)) if o]
+                        b = "edge"
+                    elif ref is not None and pid in rows[ref]:
+                        refs, b = [rows[ref][pid]], "ref"
+                    else:
+                        refs, b = [rows[o][pid] for o in order if o != k and pid in rows[o]], "median"
+                    if not refs:
+                        continue
+                    med = np.median(np.asarray(refs, np.float64), axis=0)
+                    ds.append(np.asarray(v, np.float64) - med)
+                    basis.add(b)
+                if not ds:
+                    continue
+                d = np.mean(ds, axis=0)
+                out[k] = dict(temp=round(float(d[0]), 2), tint=round(float(d[1]), 2), exp=round(float(d[2]), 3),
+                              people=len(ds), basis=sorted(basis)[0] if len(basis) == 1 else "mixed",
+                              flag=bool(max(abs(d[0]), abs(d[1])) >= SKIN_FLAG))
+        return out
+
+    def skin_fix(self, keys: list[str]) -> None:
+        """피부톤 맞추기: 고른 컷의 WB(따뜻함 · 마젠타)를 같은 인물의 다른 컷 쪽으로 차이만큼 옮긴다. 밝기는 두고 색만."""
+        with self.lock:
+            if self.store is None:
+                return
+            rep = self._skin_report()
+            todo = [(k, rep[k]) for k in keys if k in rep and k in self.by_key and not self.store.cuts[k].get("locked")]
+            todo = [(k, r) for k, r in todo if max(abs(r["temp"]), abs(r["tint"])) >= SKIN_MIN_FIX]
+            if not todo:
+                self._toast("맞출 피부톤 차이가 없습니다 (같은 그룹에 같은 인물이 나오는 컷이 있어야 합니다)")
+                return
+            self._push_undo()
+            for k, r in todo:
+                it = self.store.cuts[k]["intent"]
+                sat = max(float(self.total(k)["sat"]), 0.3)          # 채도 뒤에서 잰 차이라 채도만큼 나눠야 그만큼 움직인다
+                it["temp"] = round(float(np.clip(it["temp"] - r["temp"] / sat, -40, 40)), 2)
+                it["tint"] = round(float(np.clip(it["tint"] - r["tint"] / sat, -40, 40)), 2)
+            n = len(todo)
+        self._toast(f"{n}컷의 피부톤을 같은 인물의 다른 컷에 맞췄습니다")
+        self._bump()
+        self._schedule_apply()
+
     def set_cut(self, keys: list[str], locked=None, excluded=None, use_exp=..., use_wb=..., use_black=...,
                 use_sat=..., space=...) -> None:
         with self.lock:
@@ -2951,7 +3092,7 @@ class Engine:
                     "diag": self.last_diag, "caps": self.caps(),
                     "clipboard": ({k: self.clipboard[k] for k in ("key", "index", "name")} | {
                         "has_trim": bool(self.clipboard["trim"]), "has_adj": bool(self.clipboard["adj"])}) if self.clipboard else None,
-                    "thumb_epoch": self.thumb_epoch}
+                    "thumb_epoch": self.thumb_epoch, "playhead": dict(self.playhead)}
             if self.job is not None:
                 j = self.job
                 base["job"] = {"kind": j["kind"], "total": j["total"], "done": j["done"],
@@ -2962,6 +3103,7 @@ class Engine:
             base["settings"] = dict(st.settings)
             base["can_undo"], base["can_redo"] = bool(self.undo_stack), bool(self.redo_stack)
             active = set(self.job["active"]) if self.job else set()
+            skin = self._skin_report()
             counts: dict[str, dict] = {}
             for cut in self.cuts:
                 k = cut["key"]
@@ -2997,11 +3139,12 @@ class Engine:
                     "cm": (lambda m: m if m["manual"] else None)(self._cm(cut)),
                     "camera": spaces.from_camera(cut.get("meta"))[1] or None,
                     "adj": c.get("adj"),
+                    "skin": skin.get(k),
                     "sync": self._sync_state(cut), "drift": self.drift.get(cut["id"]),
                     "post": self._post_lut(k),
                     "split": "#" in k,
                     "shared": sum(1 for x in self.by_key.get(k, [])),
-                    "fade": (lambda q: {f: q[f] for f in ("fl", "ft", "fc", "fs")} if any(q[f] for f in ("fl", "ft", "fc", "fs")) else None)(
+                    "film_fade": (lambda q: {f: q[f] for f in ("fl", "ft", "fc", "fs")} if any(q[f] for f in ("fl", "ft", "fc", "fs")) else None)(
                         self._trim_state(c.get("trim"))["lut"]) if c.get("trim") else None,
                     "trim_black": (lambda t: round(float(np.mean(t["lut"]["lift"])) * 0.0005 * (1.0 if t["lut"]["enc"] == "d" else 0.25), 5)
                                    )(self._trim_state(c.get("trim"))) if c.get("trim") else 0.0,
@@ -3052,6 +3195,7 @@ class Engine:
             return base
 
     def shutdown(self) -> None:
+        self._ph_stop.set()
         with self.lock:
             if self.job is not None:
                 self.job["cancel"] = True

@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
+import re
 import sys
 
 from ..store import cut_key
@@ -85,6 +86,21 @@ def frames_to_tc(frame: int, fps: float, drop: bool = False) -> str:
     return f"{s // 3600:02d}:{(s // 60) % 60:02d}:{s % 60:02d}{sep}{ff:02d}"
 
 
+def tc_to_frames(tc: str, fps: float) -> int | None:
+    """frames_to_tc 의 반대. 드롭 프레임(; 구분)도 읽는다. 읽을 수 없으면 None."""
+    m = re.match(r"^\s*(\d+):(\d+):(\d+)([:;.,])(\d+)\s*$", str(tc or ""))
+    if not m:
+        return None
+    hh, mm, ss, sep, ff = int(m[1]), int(m[2]), int(m[3]), m[4], int(m[5])
+    base = int(round(fps)) or 24
+    frame = ((hh * 60 + mm) * 60 + ss) * base + ff
+    if sep in ";," and base in (30, 60):
+        d = 2 if base == 30 else 4
+        mins = hh * 60 + mm
+        frame -= d * (mins - mins // 10)
+    return frame
+
+
 def _call(obj, name, *args, default=None):
     fn = getattr(obj, name, None)
     if fn is None:
@@ -107,6 +123,8 @@ class ResolveSession:
         self._timeline = None
         self._fps = 24.0
         self._drop = False
+        self._spans: list[tuple] = []
+        self._tl_id = ""
 
     # ------------------------------------------------------------------ 정보
     def _project(self):
@@ -170,7 +188,26 @@ class ResolveSession:
         self._timeline, self._fps = tl, d["fps"]
         self._drop = str(_call(tl, "GetSetting", "timelineDropFrameTimecode", default="0")) == "1"
         found, self._items = self._scan(tl, node_label, d["fps"])
+        self._spans = [(c["start"], c["start"] + c["dur"], c["track"], c["id"]) for c in found]
+        self._tl_id = str(_call(tl, "GetUniqueId", default="") or "")
         return found
+
+    def current_cut(self) -> str | None:
+        """Resolve 재생헤드 아래에 보이는 컷 (겹치면 위 트랙). 다른 타임라인을 보고 있거나 알 수 없으면 None."""
+        if self._timeline is None or not self._spans:
+            return None
+        pm = self.resolve.GetProjectManager()
+        project = pm.GetCurrentProject() if pm else None
+        if project is None or _call(project, "IsRenderingInProgress", default=False):
+            return None                                     # 렌더 중에는 Resolve 를 건드리지 않는다
+        tl = _call(project, "GetCurrentTimeline", default=None)
+        if tl is None or str(_call(tl, "GetUniqueId", default="") or "") != self._tl_id:
+            return None
+        frame = tc_to_frames(_call(tl, "GetCurrentTimecode", default="") or "", self._fps)
+        if frame is None:
+            return None
+        hit = [s for s in self._spans if s[0] <= frame < s[1]]
+        return max(hit, key=lambda s: s[2])[3] if hit else None
 
     def _scan(self, tl, node_label: str, fps: float) -> tuple[list[dict], dict]:
         d = {"fps": fps}

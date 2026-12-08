@@ -4,6 +4,8 @@
 // 조리개를 돌린 것처럼 밝기가 넘어가게 한다.
 // 상수는 balance/color/preview.py 와 같아야 한다.
 
+import { clipInfo, paintClip } from "./scope.js";
+
 const LO = -8, RANGE = 14, K = 1.495, G = 1.15;
 const PRE = new Float32Array(256);
 for (let v = 1; v < 256; v++) PRE[v] = 0.18 * Math.pow(2, (v / 255) * RANGE + LO);
@@ -55,6 +57,8 @@ export class Thumbs {
     this.items = new Map();       // id → item
     this.anim = new Set();
     this.raf = 0;
+    this.clip = false;            // 클리핑 표시 (블랙 바닥에 붙은 곳 · 하이라이트 클립)
+    this.onDraw = null;           // (id) => void: 썸네일을 다시 그렸을 때 (스코프 갱신용)
     this.io = "IntersectionObserver" in window
       ? new IntersectionObserver((es) => {
           for (const e of es) {
@@ -192,6 +196,33 @@ export class Thumbs {
     this._draw(it, true);
   }
 
+  /** 클리핑 표시를 켜고 끈다. 모든 썸네일을 다시 그린다. */
+  setClip(on) {
+    if (this.clip === !!on) return;
+    this.clip = !!on;
+    for (const it of this.items.values()) { it.dirty = true; if (it.visible) this._draw(it, true); }
+  }
+
+  /** 지금 그려진 그림 (클리핑 칠하기 전). 그리기를 미뤄 둔 썸네일이면 그린다. 없으면 null. */
+  pixels(id) {
+    const it = this.items.get(id);
+    if (!it || !it.src || !it.out) return null;
+    if (it.dirty) this._draw(it, true);
+    return { data: it.out.data, w: it.out.width, h: it.out.height };
+  }
+
+  _put(it) {
+    if (this.clip) {
+      if (!it.ov || it.ov.width !== it.out.width || it.ov.height !== it.out.height) it.ov = it.ctx.createImageData(it.out.width, it.out.height);
+      paintClip(it.out.data, clipInfo(it.out.data, it.out.width, it.out.height), it.ov.data);
+      it.ctx.putImageData(it.ov, 0, 0);
+    } else {
+      it.ctx.putImageData(it.out, 0, 0);
+    }
+    it.dirty = false;
+    if (this.onDraw) this.onDraw(it.id);
+  }
+
   /** 게인 [r, g, b] 와 오프셋 [r, g, b] (선형. L' = gain·L + offset). animate 면 부드럽게 넘어간다. */
   setGain(id, gain, offset = [0, 0, 0], animate = true) {
     const it = this.items.get(id);
@@ -263,8 +294,7 @@ export class Thumbs {
     // (LUT 를 못 받았으면 훑어보는 프레임은 ShotBalance 의 보정으로 그린다)
     if ((it.raw && !it.main) || it.scrubRaw) {
       it.out.data.set(it.src);
-      it.ctx.putImageData(it.out, 0, 0);
-      it.dirty = false;
+      this._put(it);
       return;
     }
     const s = it.src, o = it.out.data, c = it.cur;
@@ -296,7 +326,6 @@ export class Thumbs {
       }
     }
     if (it.post && !it.raw) o.set(applyLut3(it.post, o));
-    it.ctx.putImageData(it.out, 0, 0);
-    it.dirty = false;
+    this._put(it);
   }
 }
