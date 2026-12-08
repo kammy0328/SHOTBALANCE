@@ -1145,3 +1145,30 @@ def test_contrast_before_saturation_in_match(eng):
     assert np.allclose(c - c.mean(), np.array([0.45, 0.40, 0.35]) - 0.40, atol=2e-3)   # 채널 차이(색)는 그대로
     assert c.mean() > 0.40                                            # 그레이보다 밝은 곳은 더 밝게
     eng.intent("cut", [a["key"]], reset=True)
+
+
+def test_film_fade_same_lut_for_the_group(eng):
+    """필름 페이드: 그룹 전체에 같은 곡선 = 다듬기 값이 없는 컷끼리는 같은 LUT 파일 하나. 다듬기 초기화가 페이드를 지우지 않는다."""
+    from balance.color import finlut
+    s = eng.state()
+    g = s["groups"][0]["id"]
+    keys = list({c["key"] for c in s["cuts"] if c["group"] == g and c["has_trim"]})
+    for k in keys:
+        eng.store.cut(k)["trim"] = None
+    eng.set_fade(keys, "matte")
+    items = eng.session._items
+    ids = [c["id"] for c in eng.cuts if c["key"] in keys]
+    tl = lambda i: items[i].graph.luts.get(items[i].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    wait(lambda: all("_f08z01006" in tl(i) for i in ids), 20)
+    assert len({tl(i) for i in ids}) == 1                             # 모두 같은 파일
+    st = next(c for c in eng.state()["cuts"] if c["key"] == keys[0])
+    assert st["fade"] == finlut.PRESETS["matte"]
+    eng.set_fade(keys[:1], change={"fl": 2})
+    assert next(c for c in eng.state()["cuts"] if c["key"] == keys[0])["fade"]["fl"] == 10
+    # 마지막 다듬기의 '값 지우기' 는 페이드를 남긴다
+    eng.finish("reset", keys=keys)
+    wait(lambda: eng.job is None, 60)
+    assert all(next(c for c in eng.state()["cuts"] if c["key"] == k)["fade"] for k in keys)
+    eng.set_fade(keys, "off")
+    assert all(eng.store.cuts[k].get("trim") is None for k in keys)
+    wait(lambda: all(tl(i) == "" for i in ids), 20)

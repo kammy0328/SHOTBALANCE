@@ -635,3 +635,11 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 .sync-btn:disabled { opacity: .5; cursor: default; }
 
 .m-hint { font: 400 11px/1 var(--font); color: var(--k5); margin-left: 4px; }
+
+.fd-rows { display: grid; grid-template-columns: 1fr; gap: 5px; margin-top: 8px; }
+.fd-row { display: grid; grid-template-columns: 1fr 34px 64px 34px; align-items: center; gap: 6px; }
+.fd-row > span { font: 11.5px/1.2 var(--font); color: var(--k5); }
+.fd-row b { font: 500 12px/1 var(--font); color: var(--k8); text-align: center; min-width: 44px; }
+.fd-row button { height: 24px; border-radius: 6px; border: 1px solid var(--k3); background: transparent; color: var(--k7); font: 12px/1 var(--font); cursor: pointer; padding: 0; }
+.fd-row button:hover:not(:disabled) { border-color: var(--k5); color: var(--k8); }
+.fd-row button:disabled { opacity: .4; cursor: default; }

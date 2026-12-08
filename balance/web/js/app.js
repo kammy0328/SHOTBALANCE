@@ -1185,8 +1185,30 @@ function renderTb() {
   $("#tb-note").textContent = !keys.length ? `고른 컷에 ${st.settings.trim_label} 노드가 없습니다`
     : `어두운 쪽만 움직이고 미드톤은 그대로입니다. ${m === "group" ? "그룹의 모든 컷에 같은 양을 더합니다" : "고른 컷에 더합니다"}`;
 }
+function renderFade() {
+  const st = ui.st, sec = $("#m-fade");
+  if (!sec) return;
+  const m = mode();
+  sec.hidden = !st.cuts.some((c) => c.has_trim) || m === "none";
+  if (sec.hidden) return;
+  const keys = tbKeys(), cuts = st.cuts.filter((c) => keys.includes(c.key));
+  $("#fd-scope").textContent = m === "group" ? `그룹 ${keys.length}컷` : keys.length > 1 ? `${keys.length}컷` : "";
+  const sig = (c) => JSON.stringify(c.fade || null), same = new Set(cuts.map(sig)).size <= 1;
+  const f = (cuts[0] && cuts[0].fade) || { fl: 0, ft: 0, fc: 0, fs: 0 };
+  const PRE = { print: { fl: 4, ft: -1, fc: 8, fs: 4 }, matte: { fl: 8, ft: 0, fc: 10, fs: 6 }, vintage: { fl: 12, ft: 1, fc: 14, fs: 8 } };
+  const name = !same ? "컷마다 다름" : !cuts[0] || !cuts[0].fade ? "꺼짐" : (Object.entries(PRE).find(([, v]) => JSON.stringify(v) === JSON.stringify({ fl: f.fl, ft: f.ft, fc: f.fc, fs: f.fs })) || ["직접"])[0];
+  $("#fd-val").textContent = { print: "프린트", matte: "매트", vintage: "빈티지" }[name] || name;
+  $("#fd-fl").textContent = `+${(f.fl * 0.5).toFixed(1)}%`;
+  $("#fd-fc").textContent = `${(100 - f.fc * 0.5).toFixed(1)}%`;
+  $("#fd-fs").textContent = `−${f.fs * 5}%`;
+  $("#fd-ft").textContent = ["쿨 2", "쿨 1", "중성", "웜 1", "웜 2"][f.ft + 2];
+  $$("#m-fade button").forEach((b) => { b.disabled = !keys.length || !!st.job; });
+  $("#fd-note").textContent = !keys.length ? `고른 컷에 ${st.settings.trim_label} 노드가 없습니다`
+    : `LOOK 뒤 ${st.settings.trim_label} 노드에 같은 곡선으로 겁니다 (스틸을 재지 않음). 미드톤은 그대로. ${m === "group" ? "그룹의 모든 컷에" : "고른 컷에"}`;
+}
 function renderAdj() {
   renderTb();
+  renderFade();
   const st = ui.st, sec = $("#m-adj");
   if (!sec) return;
   const any = st.cuts.some((c) => c.has_adj), m = mode();
@@ -1731,6 +1753,9 @@ function wire() {
     const anyOn = pool.some((c) => (which === "nr" ? c.nr_on : c.grain_on));
     act("nodes", { which, on: !anyOn, keys: keys.length ? keys : null });
   }));
+  // 필름 페이드: 프리셋 · 세부
+  $$("#m-fade [data-fd]").forEach((b) => b.addEventListener("click", () => { const keys = tbKeys(); if (keys.length) act("fade", { keys, fade: b.dataset.fd }); }));
+  $$("#m-fade [data-fc]").forEach((b) => hold(b, () => { const keys = tbKeys(); if (keys.length) act("fade", { keys, change: { [b.dataset.fc]: +b.dataset.d } }); }));
   // TRIM 블랙 레벨: 컷 · 그룹 단위로
   $$("#m-tb [data-tb]").forEach((b) => hold(b, () => { const keys = tbKeys(); if (keys.length) act("trim/black", { keys, delta: +b.dataset.tb }); }));
   // 암부 디테일: 컷 · 그룹 단위로 바로

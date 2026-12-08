@@ -224,6 +224,26 @@
         <div class="wb-note" id="tb-note"></div>
       </section>
 
+      <section class="m-adj" id="m-fade" hidden>
+        <div class="m-sub">
+          <span>필름 페이드 <small id="fd-scope"></small></span>
+          <span class="sat-val num" id="fd-val"></span>
+        </div>
+        <div class="steps steps-sm steps-4">
+          <button class="step" data-fd="off" title="페이드 끄기">끄기</button>
+          <button class="step" data-fd="print" title="약한 프린트: 바닥 +2%, 쿨 베이스, 화이트 96%, 섀도 채도 −20%">프린트</button>
+          <button class="step" data-fd="matte" title="매트: 바닥 +4%, 중성, 화이트 95%, 섀도 채도 −30%">매트</button>
+          <button class="step" data-fd="vintage" title="빈티지: 바닥 +6%, 웜 베이스, 화이트 93%, 섀도 채도 −40%">빈티지</button>
+        </div>
+        <div class="fd-rows">
+          <div class="fd-row"><span>바닥</span><button data-fc="fl" data-d="-1">−</button><b id="fd-fl">0%</b><button data-fc="fl" data-d="1">+</button></div>
+          <div class="fd-row"><span>화이트</span><button data-fc="fc" data-d="1">−</button><b id="fd-fc">100%</b><button data-fc="fc" data-d="-1">+</button></div>
+          <div class="fd-row"><span>섀도 채도</span><button data-fc="fs" data-d="1">−</button><b id="fd-fs">0%</b><button data-fc="fs" data-d="-1">+</button></div>
+          <div class="fd-row"><span>베이스 색</span><button data-fc="ft" data-d="-1" title="쿨(틸) 쪽으로">쿨</button><b id="fd-ft">중성</b><button data-fc="ft" data-d="1" title="웜 쪽으로">웜</button></div>
+        </div>
+        <div class="wb-note" id="fd-note"></div>
+      </section>
+
       <section class="m-adj" id="m-adj" hidden>
         <div class="m-sub">
           <span>암부 디테일 <small id="adj-scope"></small></span>

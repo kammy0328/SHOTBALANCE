@@ -992,7 +992,8 @@ class Engine:
         def state_of(c):
             st = self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))
             if enc_box["enc"] and st["lut"]["enc"] != enc_box["enc"]:
-                st["lut"] = finlut.empty(enc_box["enc"])     # 노드 위치가 바뀌었다: 예전 곡선은 뜻이 달라진다
+                # 노드 위치가 바뀌었다: 예전 곡선은 뜻이 달라진다 (페이드는 위치와 상관없이 같은 뜻이라 남긴다)
+                st["lut"] = {**finlut.empty(enc_box["enc"]), **{k: st["lut"][k] for k in finlut.FADE_KEYS}}
             if action == "run":
                 # 0.5 는 블랙을 CDL(Offset · Slope)로 맞췄다. 로그 노드의 Offset 은 화면 전체를 움직이므로 지우고
                 # 어두운 쪽에만 걸리는 곡선으로 다시 맞춘다
@@ -1079,9 +1080,13 @@ class Engine:
                 self.session.open_color_page()
                 if action == "reset":
                     for c in cuts:
-                        write(c, self._trim_state(None))
+                        # 다듬기 값만 지우고 필름 페이드는 남긴다
+                        old = self._trim_state(self.store.cuts.get(c["key"], {}).get("trim"))
+                        keep = {**self._trim_state(None), "lut": finlut.norm({**finlut.empty(old["lut"]["enc"]),
+                                                                              **{k: old["lut"][k] for k in finlut.FADE_KEYS}})}
+                        write(c, keep)
                         with self.lock:
-                            self.store.cuts[c["key"]]["trim"] = None
+                            self.store.cuts[c["key"]]["trim"] = keep if finlut.has_fade(keep["lut"]) else None
                         step()
                     self.last_finish = None
                     self._toast(f"{label} 노드에 쓴 값을 {len(cuts)}컷에서 지웠습니다", "ok")
@@ -2381,6 +2386,42 @@ class Engine:
             return "d" if t[0] > look[0] else "i"
         return (self.last_finish or {}).get("enc") or "d"
 
+    def set_fade(self, keys, fade=None, change: dict | None = None) -> None:
+        """필름 페이드를 TRIM 노드에 건다 (모든 고른 컷에 같은 곡선. 스틸을 재지 않는다).
+        fade: 프리셋 이름(print · matte · vintage), 값 {fl, ft, fc, fs}, 'off' 또는 None(끄기).
+        change: 지금 값에 더할 것 {fl: +1 …} (세부 조정)."""
+        from .color import finlut
+        with self.lock:
+            if self.store is None or not keys:
+                return
+            label = self.store.settings["trim_label"].strip().lower()
+            ks = [k for k in keys if k in self.by_key and any(label in (c.get("labels") or []) for c in self.by_key[k])]
+            if not ks:
+                self._toast(f"라벨이 {self.store.settings['trim_label']} 인 노드가 있는 컷이 없습니다. LOOK 뒤, Grain 앞에 만들어 주세요", "warn")
+                return
+            if isinstance(fade, str) and fade in finlut.PRESETS:
+                base = dict(finlut.PRESETS[fade])
+            elif isinstance(fade, dict):
+                base = {k: int(fade.get(k, 0)) for k in finlut.FADE_KEYS}
+            else:
+                base = None if change else {k: 0 for k in finlut.FADE_KEYS}
+            self._push_undo()
+            for k in ks:
+                c = self.store.cut(k)
+                st = self._trim_state(c.get("trim"))
+                if not c.get("trim"):
+                    st["lut"] = finlut.empty(self._trim_enc(self.by_key[k][0]))
+                cur = {f: st["lut"][f] for f in finlut.FADE_KEYS}
+                new = dict(base) if base is not None else cur
+                for f, d in (change or {}).items():
+                    if f in finlut.FADE_KEYS:
+                        new[f] = (cur[f] if base is None else new[f]) + int(d)
+                st["lut"] = finlut.norm({**st["lut"], **new})
+                plain = finlut.is_identity(st["lut"]) and st["slope"] == 1.0 and not any(st["offset"])
+                c["trim"] = None if plain else st
+        self._bump()
+        self._sync_nodes(ks, ["trim"])
+
     def trim_black(self, keys, delta: float) -> None:
         """TRIM 노드의 블랙 레벨을 손으로 올리고 내린다 (어두운 쪽에만 걸리는 곡선. 미드톤은 그대로).
         delta: 화면 신호에서의 양 (0.0025 = 0.25%). 컷마다 지금 값에 더한다 (그룹 전체면 모든 컷에 같은 양)."""
@@ -2723,6 +2764,8 @@ class Engine:
                     "camera": spaces.from_camera(cut.get("meta"))[1] or None,
                     "adj": c.get("adj"),
                     "sync": self._sync_state(cut), "drift": self.drift.get(cut["id"]),
+                    "fade": (lambda q: {f: q[f] for f in ("fl", "ft", "fc", "fs")} if any(q[f] for f in ("fl", "ft", "fc", "fs")) else None)(
+                        self._trim_state(c.get("trim"))["lut"]) if c.get("trim") else None,
                     "trim_black": (lambda t: round(float(np.mean(t["lut"]["lift"])) * 0.0005 * (1.0 if t["lut"]["enc"] == "d" else 0.25), 5)
                                    )(self._trim_state(c.get("trim"))) if c.get("trim") else 0.0,
                     "trim": c.get("trim"),

@@ -39,6 +39,23 @@ GAIN_STEP = 0.002          # 화이트 gain
 GAIN_MAX = 60              # ±0.12
 CON_STEP = 0.005           # 대비
 CON_MAX = 60               # ±0.30 (PIVOTS 안의 어느 기준에서도 곡선이 뒤집히지 않는다)
+
+# 필름 페이드 (모든 컷에 같은 곡선. 화면에 가까운 신호 u 에서, 다른 다듬기 뒤에 건다)
+FADE_STEP = 0.005          # 바닥 · 천장 한 단계 = 화면 0.5%
+FADE_MAX = 16              # 바닥을 8% 까지 띄운다
+CEIL_MAX = 14              # 화이트를 7% 까지 내린다 (93%)
+DESAT_STEP = 0.05          # 섀도 채도 한 단계 = 5%
+DESAT_MAX = 12             # 60% 까지
+FADE_T = 0.45              # 이 밝기 위로는 바닥 · 베이스 색 · 섀도 채도가 걸리지 않는다
+FADE_H = 0.60              # 이 밝기 위부터 천장으로 눌러 준다
+TINTS = {-2: (-0.008, 0.002, 0.012), -1: (-0.004, 0.001, 0.006), 0: (0.0, 0.0, 0.0),        # 쿨(틸) · 중성 · 웜, 바닥이 1 일 때의 색
+         1: (0.006, 0.002, -0.004), 2: (0.012, 0.004, -0.008)}
+FADE_KEYS = ("fl", "ft", "fc", "fs")
+PRESETS = {                # 바닥(단계), 베이스 색, 천장(단계), 섀도 채도(단계)
+    "print": dict(fl=4, ft=-1, fc=8, fs=4),       # 약한 프린트: 바닥 +2%, 쿨, 화이트 96%, 섀도 채도 −20%
+    "matte": dict(fl=8, ft=0, fc=10, fs=6),       # 매트: +4%, 중성, 95%, −30%
+    "vintage": dict(fl=12, ft=1, fc=14, fs=8),    # 빈티지: +6%, 웜, 93%, −40%
+}
 PIVOTS = tuple(round(0.20 + 0.025 * n, 3) for n in range(21))                   # 대비의 기준 밝기 0.20 … 0.70
 PV_DEFAULT = min(range(len(PIVOTS)), key=lambda i: abs(PIVOTS[i] - PIVOT))
 
@@ -126,7 +143,12 @@ def limit_sat(code, knee):
 
 # ------------------------------------------------------------------ 매개변수
 def empty(enc: str = "d") -> dict:
-    return dict(lift=[0, 0, 0], con=0, pv=PV_DEFAULT, gain=0, knee=0, ceil=0, enc=enc)
+    return dict(lift=[0, 0, 0], con=0, pv=PV_DEFAULT, gain=0, knee=0, ceil=0, enc=enc, fl=0, ft=0, fc=0, fs=0)
+
+
+def has_fade(p: dict | None) -> bool:
+    q = norm(p)
+    return any(q[k] for k in FADE_KEYS)
 
 
 def norm(p: dict | None) -> dict:
@@ -137,12 +159,14 @@ def norm(p: dict | None) -> dict:
     pv = int(max(0, min(len(PIVOTS) - 1, int(p.get("pv", PV_DEFAULT))))) if con else PV_DEFAULT
     return dict(lift=[c(v, LIFT_MAX) for v in p["lift"]], con=con, pv=pv, gain=c(p["gain"], GAIN_MAX),
                 knee=int(max(0, min(len(KNEES) - 1, p["knee"]))), ceil=int(max(0, min(len(CEILS) - 1, p["ceil"]))),
-                enc="i" if p.get("enc") == "i" else "d")
+                enc="i" if p.get("enc") == "i" else "d",
+                fl=int(max(0, min(FADE_MAX, int(p.get("fl", 0))))), ft=int(max(-2, min(2, int(p.get("ft", 0))))),
+                fc=int(max(0, min(CEIL_MAX, int(p.get("fc", 0))))), fs=int(max(0, min(DESAT_MAX, int(p.get("fs", 0))))))
 
 
 def is_identity(p: dict | None) -> bool:
     q = norm(p)
-    return not any(q["lift"]) and not q["con"] and not q["gain"] and not q["knee"] and not q["ceil"]
+    return not any(q["lift"]) and not q["con"] and not q["gain"] and not q["knee"] and not q["ceil"] and not has_fade(q)
 
 
 def _luma_op(code, enc, op):
@@ -177,14 +201,42 @@ def apply(code, p: dict) -> np.ndarray:
         out = _luma_op(out, enc, lambda u: np.where(u > kk, kk + span * np.tanh((u - kk) / span), u))
     if q["knee"]:
         out = limit_sat(out, KNEES[q["knee"]])
+    if has_fade(q):
+        out = fade(out, q)
     return out
+
+
+def fade(code, q: dict) -> np.ndarray:
+    """필름 페이드. 채널마다 화면에 가까운 신호(u)로 옮겨서:
+      1. 바닥: 어두운 곳을 띄운다. 밝기 FADE_T 위는 그대로 (Offset 처럼 전체를 올리지 않는다)
+      2. 베이스 색: 띄운 바닥에 프린트 베이스의 옅은 색 (쿨/웜)
+      3. 섀도 채도: 띄운 바닥의 색을 뺀다 (들뜬 블랙에 색이 남으면 비디오처럼 보인다)
+      4. 천장: 밝기 FADE_H 위를 눌러 화이트가 100% 에 닿지 않게 (숄더)
+    모두 단조이고 미드톤은 거의 그대로다."""
+    enc = q["enc"]
+    u = np.clip(to_u(np.asarray(code, np.float64), enc), 0.0, U_MAX)
+    y = u @ LUMA
+    w = 1.0 - _smooth(np.clip(y, 0, 1) / FADE_T)                    # 어두운 곳의 무게 (0 ~ 1)
+    floor = q["fl"] * FADE_STEP
+    if q["fs"]:
+        k = 1.0 - q["fs"] * DESAT_STEP * w
+        u = y[..., None] + (u - y[..., None]) * k[..., None]
+    if floor:
+        u = u + (floor * w)[..., None] + np.asarray(TINTS[q["ft"]]) * (q["fl"] / FADE_MAX * 2.0) * w[..., None]
+    if q["fc"]:
+        drop = q["fc"] * FADE_STEP                                    # y = 1 에서 이만큼 내린다
+        yy = u @ LUMA
+        s = _smooth((yy - FADE_H) / (1.0 - FADE_H))
+        u = u - (drop * s * np.clip(yy, 0, 1) ** 2)[..., None]
+    return from_u(np.clip(u, 0.0, U_MAX), enc)
 
 
 def name(p: dict) -> str:
     q = norm(p)
     s = lambda v: f"{'m' if v < 0 else 'p'}{abs(v):02d}"       # noqa: E731
     pv = "" if q["pv"] == PV_DEFAULT else "v%02d" % q["pv"]          # (3.11 은 f-문자열 안에 같은 따옴표를 못 쓴다)
-    return (f"SB_fin_{q['enc']}_l{s(q['lift'][0])}{s(q['lift'][1])}{s(q['lift'][2])}_c{s(q['con'])}{pv}_g{s(q['gain'])}"
+    fd = f"_f{q['fl']:02d}{'mzp'[0] if q['ft'] < 0 else ('p' if q['ft'] > 0 else 'z')}{abs(q['ft'])}{q['fc']:02d}{q['fs']:02d}" if has_fade(q) else ""
+    return (f"SB_fin_{q['enc']}_l{s(q['lift'][0])}{s(q['lift'][1])}{s(q['lift'][2])}_c{s(q['con'])}{pv}{fd}_g{s(q['gain'])}"
             f"_r{q['ceil']:02d}_s{q['knee']:02d}.cube")
 
 

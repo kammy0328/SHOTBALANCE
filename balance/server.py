@@ -94,6 +94,7 @@ def _actions(engine: Engine, quit_cb):
                                           (float(d["floor"]) if d.get("floor") is not None else None)),
         "shadow": lambda d: engine.shadow(str(d.get("action", "run")), d.get("keys"), str(d.get("strength", "mid")),
                                           float(d.get("top", 0.30))),
+        "fade": lambda d: engine.set_fade(d.get("keys"), d.get("fade"), d.get("change")),
         "trim/black": lambda d: engine.trim_black(d.get("keys"), float(d.get("delta", 0))),
         "resolve/sync": lambda d: engine.sync(d.get("keys")),
         "resolve/check": lambda d: engine.check_sync(d.get("keys")),
