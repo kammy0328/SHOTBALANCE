@@ -1307,6 +1307,75 @@ function timelinesPop() {
   return p;
 }
 
+/* ────────────────────────────────────────────────────── 복사 · 붙여넣기 */
+function copyCut() {
+  const cuts = selCuts();
+  if (!cuts.length) return toast("값을 복사할 컷을 고르세요");
+  const c = cuts.find((x) => x.id === ui.anchor) || cuts[0];
+  act("copy", { key: c.key });
+}
+
+function pasteCut(opts = {}) {
+  const keys = selKeys();
+  if (!ui.st.clipboard) return toast("먼저 컷을 고르고 Ctrl+C 로 복사하세요");
+  if (!keys.length) return toast("붙여 넣을 컷을 고르세요");
+  act("paste", { keys, mode: opts.mode || "result", parts: opts.parts || null });
+}
+
+const PASTE_PARTS = [["exposure", "노출 · 화이트밸런스"], ["sat", "채도"], ["trim", "마지막 다듬기 (TRIM)"], ["adj", "암부 디테일 (ADJ)"], ["nodes", "NR · 그레인 켜짐"]];
+function pastePop() {
+  const cb = ui.st.clipboard, opt = ui.paste || (ui.paste = { mode: "result", parts: new Set(["exposure", "sat", "trim", "adj"]) });
+  const n = selKeys().length;
+  const p = h("div", "pop", `<h3>골라서 붙여넣기</h3>
+    <p class="pop-text">${cb ? `${F.pad2(cb.index)}번 컷(${F.esc(cb.name)})의 값을 고른 ${n}컷에 붙여 넣습니다.` : "먼저 컷을 고르고 Ctrl+C 로 복사하세요."}</p>
+    <div class="pop-row"><span>무엇을<small>값 그대로: 결과가 원본 컷과 똑같습니다 (붙인 컷은 잠김). 손으로 바꾼 값만: 자동 매칭은 그대로 두고 밝게 · 따뜻하게 · 채도 조정만</small></span>
+      <div class="seg" id="ps-mode"><button data-v="result" class="${opt.mode === "result" ? "is-on" : ""}">값 그대로</button><button data-v="intent" class="${opt.mode === "intent" ? "is-on" : ""}">손으로 바꾼 값만</button></div></div>
+    ${PASTE_PARTS.map(([k, t]) => `<label class="pop-row fin-part"><span>${t}${k === "trim" && cb && !cb.has_trim ? "<small>복사한 컷에 없음 (붙이면 지워짐)</small>" : ""}${k === "adj" && cb && !cb.has_adj ? "<small>복사한 컷에 없음 (붙이면 지워짐)</small>" : ""}</span><input type="checkbox" data-pp="${k}"${opt.parts.has(k) ? " checked" : ""}></label>`).join("")}
+    <div class="people-actions" style="padding:4px 12px 10px"><button class="btn is-solid" id="ps-run"${cb && n ? "" : " disabled"}>붙여넣기</button></div>`);
+  p.addEventListener("click", (e) => {
+    const m = e.target.closest("#ps-mode button");
+    if (m) { opt.mode = m.dataset.v; [...m.parentElement.children].forEach((b) => b.classList.toggle("is-on", b === m)); return; }
+    if (e.target.closest("#ps-run")) {
+      if (!opt.parts.size) return toast("붙여 넣을 것을 하나 이상 고르세요");
+      closePop(); pasteCut({ mode: opt.mode, parts: [...opt.parts] });
+    }
+  });
+  p.addEventListener("change", (e) => { const c = e.target.closest("input[data-pp]"); if (c) c.checked ? opt.parts.add(c.dataset.pp) : opt.parts.delete(c.dataset.pp); });
+  return p;
+}
+
+/* 우클릭: 브라우저(웹뷰) 기본 메뉴(이미지 복사 등) 대신 ShotBalance 메뉴 */
+function cutMenu(x, y) {
+  closeMenu();
+  const cuts = selCuts(), cb = ui.st.clipboard, one = cuts.length === 1;
+  const mac = /mac/i.test(navigator.platform || navigator.userAgent), K = mac ? "⌘" : "Ctrl+", S = mac ? "⇧" : "Shift+";
+  const items = [
+    ["copy", "값 복사", K + "C", !one],
+    ["paste", cb ? `${F.pad2(cb.index)}번 값 붙여넣기` : "값 붙여넣기", K + "V", !cb || !cuts.length],
+    ["paste-pick", "골라서 붙여넣기…", mac ? S + K + "V" : K + S + "V", !cb || !cuts.length],
+    null,
+    ["lock", cuts.every((c) => c.locked) ? "잠금 풀기" : "잠금", "L", !cuts.length],
+    ["exclude", cuts.every((c) => c.excluded) ? "매칭에 다시 넣기" : "매칭에서 제외", "X", !cuts.length],
+  ];
+  const m = h("div", "ctx-menu", items.map((it) => it ? `<button data-cm="${it[0]}"${it[3] ? " disabled" : ""}><span>${it[1]}</span><kbd>${it[2]}</kbd></button>` : "<hr>").join(""));
+  document.body.appendChild(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, innerWidth - r.width - 6) + "px";
+  m.style.top = Math.min(y, innerHeight - r.height - 6) + "px";
+  ui.menu = m;
+  m.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-cm]"); if (!b || b.disabled) return;
+    closeMenu();
+    const d = b.dataset.cm;
+    if (d === "copy") copyCut();
+    else if (d === "paste") pasteCut();
+    else if (d === "paste-pick") openPop($("#btn-settings"), pastePop(), "paste");
+    else if (d === "lock") toggleFlag("locked");
+    else if (d === "exclude") toggleFlag("excluded");
+  });
+}
+function closeMenu() { if (ui.menu) { ui.menu.remove(); ui.menu = null; } }
+
 function helpPop() {
   const row = (keys, text) => `<span>${keys.map((k) => `<kbd>${k}</kbd>`).join("")}</span><span>${text}</span>`;
   return h("div", "pop is-wide", `<h3>단축키</h3><div class="keys">
@@ -1325,6 +1394,9 @@ function helpPop() {
     ${row(["B"], "경계 리뷰: 컷이 바뀌는 지점의 앞뒤 프레임 보기")}
     ${row(["\\"], "누르고 있는 동안 촬영본 보기")}
     ${row(["Ctrl", "Z"], "되돌리기. Shift 를 더하면 다시 실행")}
+    ${row(["Ctrl", "C"], "고른 컷의 값 복사 (Mac 은 ⌘)")}
+    ${row(["Ctrl", "V"], "고른 컷에 값 붙여넣기: 결과가 똑같아집니다 (붙인 컷은 잠김)")}
+    ${row(["Ctrl", "Shift", "V"], "골라서 붙여넣기 (노출 · 채도 · TRIM · ADJ · NR/그레인, 손으로 바꾼 값만)")}
   </div>`);
 }
 
@@ -1570,14 +1642,31 @@ function wire() {
   });
 
   // 키보드
+  // 우클릭: 웹뷰 기본 메뉴(이미지 복사 · 다시 불러오기 등)를 띄우지 않는다. 글을 쓰는 칸에서만 기본 메뉴(붙여넣기 등)를 둔다
+  document.addEventListener("contextmenu", (e) => {
+    const tag = (e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea") return;
+    e.preventDefault();
+    const el = e.target.closest(".cut");
+    if (!el || !ui.st) return closeMenu();
+    if (!ui.sel.has(el.dataset.id)) { ui.sel = new Set([el.dataset.id]); ui.anchor = el.dataset.id; afterSelect(); }
+    cutMenu(e.clientX, e.clientY);
+  });
+  document.addEventListener("pointerdown", (e) => { if (ui.menu && !e.target.closest(".ctx-menu")) closeMenu(); }, true);
+  window.addEventListener("blur", closeMenu);
+  // 썸네일을 끌어 이미지로 내보내지 않게 (드래그는 컷 옮기기에만)
+  document.addEventListener("dragstart", (e) => { if (e.target.tagName === "IMG" || e.target.tagName === "CANVAS") e.preventDefault(); }, true);
   document.addEventListener("keydown", (e) => {
     if (!ui.st) return;
+    if (e.key === "Escape" && ui.menu) { closeMenu(); return; }
     const tag = (e.target.tagName || "").toLowerCase();
     if (e.key === "Escape") { if (ui.pop) return closePop(); if (tag === "input") return e.target.blur(); if (ui.sel.size) { ui.sel.clear(); afterSelect(); } return; }
     if (tag === "input" || tag === "select" || tag === "textarea") return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); return act(e.shiftKey ? "redo" : "undo"); }
     if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); return act("redo"); }
+    if (mod && e.key.toLowerCase() === "c") { e.preventDefault(); return copyCut(); }
+    if (mod && e.key.toLowerCase() === "v") { e.preventDefault(); return e.shiftKey ? openPop($("#btn-settings"), pastePop(), "paste") : pasteCut(); }
     if (mod && e.key.toLowerCase() === "a") { e.preventDefault(); ui.sel = new Set(visibleCuts().map((c) => c.id)); return afterSelect(); }
     switch (e.key) {
       case "ArrowRight": e.preventDefault(); return ui.view === "edge" ? movePair(1) : move(1, e);

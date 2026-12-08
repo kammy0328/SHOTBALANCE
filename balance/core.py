@@ -93,6 +93,7 @@ class Engine:
         self.last_grain: dict | None = None        # 그레인 맞추기 결과 (저장하지 않는다)
         self.last_qc: dict | None = None           # 검수 결과 (저장하지 않는다)
         self.last_shadow: dict | None = None       # 암부 디테일 결과 (저장하지 않는다)
+        self.clipboard: dict | None = None         # 복사한 컷의 값 (Ctrl+C)
         self.thumb_epoch = 0                       # 썸네일 다시 불러오기: 브라우저 캐시를 버리게 한다
         self.version = 0
         self.undo_stack: list[dict] = []
@@ -2227,6 +2228,124 @@ class Engine:
             self._schedule_apply()
 
     # ========================================================== 되돌리기
+    # ============================================================ 복사 · 붙여넣기
+    PASTE_PARTS = ("exposure", "sat", "trim", "adj", "nodes")
+
+    def copy_cut(self, key: str) -> None:
+        """컷의 값을 복사해 둔다 (그 순간의 값). 붙여넣기는 paste_cut."""
+        with self.lock:
+            if self.store is None or key not in self.by_key:
+                return
+            c = self.store.cut(key)
+            cut = self.by_key[key][0]
+            t = self.total(key)
+            self.clipboard = dict(
+                key=key, index=cut["index"], name=cut["name"],
+                frozen={"exp": t["exp"], "wb": t["wb"], "slope": t["slope"], "offset": t["offset"], "black": t["black"], "sat": t["sat"]},
+                intent=dict(c["intent"]), use={k: c.get(k) for k in ("use_exp", "use_wb", "use_black", "use_sat")},
+                trim=json.loads(json.dumps(c.get("trim"))) if c.get("trim") else None,
+                adj=dict(c["adj"]) if c.get("adj") else None,
+                grain=c.get("grain"), nr=(self._nr_state(key) if self._nr_index(cut) else None))
+        self._toast(f"{cut['index']:02d}번 컷의 값을 복사했습니다. 다른 컷을 고르고 Ctrl+V 로 붙여 넣으세요")
+        self._bump(save=False)
+
+    def paste_cut(self, keys, mode: str = "result", parts=None) -> None:
+        """복사한 값을 붙여 넣는다.
+        mode: result = 최종 값을 그대로 (노출 · 화이트밸런스 · 블랙 · 채도가 원본 컷과 똑같다. 붙인 컷은 잠겨 자동 매칭이 바꾸지 않는다.
+              잠금을 풀면 자동값으로 돌아간다), intent = 손으로 바꾼 값(밝게 · 따뜻하게 · 채도)만 (자동 매칭은 그대로).
+        parts: exposure · sat · trim(마지막 다듬기) · adj(암부 디테일) · nodes(NR · 그레인 켜짐)."""
+        cb = self.clipboard
+        parts = [p for p in (parts or ("exposure", "sat", "trim", "adj")) if p in self.PASTE_PARTS]
+        with self.lock:
+            if self.store is None or cb is None:
+                if cb is None:
+                    self._toast("먼저 컷을 고르고 Ctrl+C 로 복사하세요", "warn")
+                return
+            if self.job is not None:
+                self._toast("다른 작업이 끝난 뒤에 다시 눌러 주세요", "warn")
+                return
+            keys = [k for k in (keys or []) if k in self.by_key and k != cb["key"]]
+            if not keys:
+                self._toast("붙여 넣을 다른 컷을 고르세요", "warn")
+                return
+            self._push_undo()
+            nodes_todo = []
+            for k in keys:
+                c = self.store.cut(k)
+                if mode == "intent":
+                    if "exposure" in parts:
+                        for f in ("exp", "temp", "tint"):
+                            c["intent"][f] = cb["intent"][f]
+                        for f in ("use_exp", "use_wb", "use_black"):
+                            c[f] = cb["use"][f]
+                    if "sat" in parts:
+                        c["intent"]["sat"] = cb["intent"]["sat"]
+                        c["use_sat"] = cb["use"]["use_sat"]
+                elif "exposure" in parts or "sat" in parts:
+                    now = self.total(k)
+                    fz = {"exp": now["exp"], "wb": now["wb"], "slope": now["slope"], "offset": now["offset"],
+                          "black": now["black"], "sat": now["sat"]}
+                    if "exposure" in parts:
+                        fz.update({f: cb["frozen"][f] for f in ("exp", "wb", "slope", "offset", "black")})
+                    if "sat" in parts:
+                        fz["sat"] = cb["frozen"]["sat"]
+                    c["frozen"], c["locked"] = json.loads(json.dumps(fz)), True
+                if "trim" in parts:
+                    c["trim"] = json.loads(json.dumps(cb["trim"])) if cb["trim"] else None
+                if "adj" in parts:
+                    c["adj"] = dict(cb["adj"]) if cb["adj"] else None
+                if "nodes" in parts:
+                    if cb["grain"] is not None:
+                        c["grain"] = cb["grain"]
+                    if cb["nr"] is not None:
+                        c["nr"] = cb["nr"]
+                nodes_todo.append(k)
+        self._bump()
+        self._schedule_apply()                                 # EXPOSURE · MATCH 는 값 쓰기로
+        self._sync_nodes(nodes_todo, [p for p in parts if p in ("trim", "adj", "nodes")])
+        what = {"result": "값을 그대로", "intent": "손으로 바꾼 값을"}[mode if mode in ("result", "intent") else "result"]
+        self._toast(f"{cb['index']:02d}번 컷의 {what} {len(keys)}컷에 붙여 넣었습니다"
+                    + (" (붙인 컷은 잠겼습니다. 잠금을 풀면 자동값으로 돌아갑니다)" if mode == "result" and {"exposure", "sat"} & set(parts) else ""), "ok")
+
+    def _sync_nodes(self, keys, parts) -> None:
+        """ShotBalance 가 기억하는 TRIM · ADJ · NR · 그레인 상태를 Resolve 노드에 그대로 쓴다 (붙여넣기 · 되돌리기 뒤)."""
+        if self.session is None or self.store is None or not keys or not parts:
+            return
+        st = self.store.settings
+        from .color import finlut
+
+        def run():
+            for k in keys:
+                c = self.store.cuts.get(k) or {}
+                for cut in self.by_key.get(k, []):
+                    labels = cut.get("labels") or []
+                    if "trim" in parts and st["trim_label"].strip().lower() in labels:
+                        t = self._trim_state(c.get("trim"))
+                        self.session.write_cdl(cut["id"], st["trim_label"], (t["slope"],) * 3, tuple(t["offset"]))
+                        rel = luts.ensure_finish(self.lut_root, t["lut"]) if not finlut.is_identity(t["lut"]) else ""
+                        if not self.session.write_lut(cut["id"], st["trim_label"], rel):
+                            self.session.refresh_luts()
+                            self.session.write_lut(cut["id"], st["trim_label"], rel)
+                    if "adj" in parts and st["adj_label"].strip().lower() in labels:
+                        rel = (c.get("adj") or {}).get("lut", "")
+                        if rel and not (self.lut_root / rel).is_file():
+                            rel = ""                              # 파일이 없어졌다 (다시 걸어야 한다)
+                        if not self.session.write_lut(cut["id"], st["adj_label"], rel):
+                            self.session.refresh_luts()
+                            self.session.write_lut(cut["id"], st["adj_label"], rel)
+                    if "nodes" in parts:
+                        if c.get("nr") is not None:
+                            for i in self._nr_index(cut):
+                                self.session.set_node_enabled(cut["id"], i, bool(c["nr"]))
+                        if c.get("grain") is not None:
+                            gl = st["grain_label"].strip().lower()
+                            idx = [i + 1 for i, lb in enumerate(labels) if lb.startswith(gl)]
+                            for n, i in enumerate(idx, 1):
+                                self.session.set_node_enabled(cut["id"], i, n == int(c["grain"]))
+            self._bump(save=False)
+
+        self.rworker.submit(run)
+
     def undo(self) -> None:
         self._history(self.undo_stack, self.redo_stack)
 
@@ -2237,12 +2356,17 @@ class Engine:
         with self.lock:
             if self.store is None or not src or self.job is not None:
                 return
+            before = {k: json.dumps([v.get("trim"), v.get("adj"), v.get("nr"), v.get("grain")], sort_keys=True)
+                      for k, v in self.store.cuts.items()}
             dst.append(self.store.snapshot())
             self.store.restore(src.pop())
             for c in self.cuts:
                 self.store.cut(c["key"])
+            changed = [k for k, v in self.store.cuts.items()
+                       if json.dumps([v.get("trim"), v.get("adj"), v.get("nr"), v.get("grain")], sort_keys=True) != before.get(k)]
         self._bump()
         self._schedule_apply()
+        self._sync_nodes(changed, ["trim", "adj", "nodes"])         # 되돌린 TRIM · ADJ · 노드 상태도 Resolve 에
 
     # ============================================================== 모델
     def download_models(self, hq: bool = False) -> None:
@@ -2320,6 +2444,8 @@ class Engine:
                     "suggestions": self._suggestions() if self.store is not None else [],
                     "finish": self.last_finish, "grain": self.last_grain, "qc": self.last_qc, "shadow": self.last_shadow,
                     "node_check": self._node_summary(),
+                    "clipboard": ({k: self.clipboard[k] for k in ("key", "index", "name")} | {
+                        "has_trim": bool(self.clipboard["trim"]), "has_adj": bool(self.clipboard["adj"])}) if self.clipboard else None,
                     "thumb_epoch": self.thumb_epoch}
             if self.job is not None:
                 j = self.job

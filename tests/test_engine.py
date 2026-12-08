@@ -988,3 +988,34 @@ def test_node_structure_check(eng):
         assert "node_check" in s and isinstance(s["node_check"]["issues"], list)
     finally:
         eng.conn.clear(); eng.conn.update(was)
+
+
+def test_copy_paste_values_between_cuts(eng):
+    """Ctrl+C · Ctrl+V: 붙인 컷의 최종 값이 원본 컷과 똑같다. TRIM · ADJ 도 Resolve 노드에 걸린다. 되돌리면 노드도 돌아간다."""
+    from balance.color import finlut
+    s = eng.state()
+    cuts = [c for c in s["cuts"] if c["node"] and c["has_trim"]]
+    a, b, c3 = cuts[0], cuts[1], cuts[2]
+    items = eng.session._items
+    eng.store.cut(a["key"])["intent"].update(exp=0.67, temp=1.0, sat=0.2)
+    eng.store.cut(a["key"])["trim"] = {"slope": 1.0, "offset": [0, 0, 0], "lut": finlut.norm({"lift": [-6, -6, -6], "enc": "d"})}
+    eng.copy_cut(a["key"])
+    eng.paste_cut([b["key"], c3["key"]])
+    ta = eng.total(a["key"])
+    for k in (b["key"], c3["key"]):
+        t = eng.total(k)
+        assert t["locked"] and all(t[f] == ta[f] for f in ("exp", "wb", "slope", "offset", "sat")), (t, ta)
+    tl = lambda c: items[c["id"]].graph.luts.get(items[c["id"]].graph.labels.index("TRIM") + 1, "")   # noqa: E731
+    wait(lambda: tl(b).startswith("ShotBalance/SB_fin_d_"), 20)
+    wait(lambda: not eng._pending(next(x for x in eng.cuts if x["key"] == b["key"])), 20)     # EXPOSURE 도 Resolve 에 썼다
+    # 되돌리면 ShotBalance 값과 TRIM 노드가 함께 돌아간다
+    eng.undo()
+    assert not eng.total(b["key"])["locked"]
+    wait(lambda: tl(b) == "", 20)
+    # 손으로 바꾼 값만: 자동 매칭은 그대로, 의도 값만 같다
+    eng.paste_cut([b["key"]], mode="intent", parts=["exposure", "sat"])
+    ib = eng.store.cuts[b["key"]]["intent"]
+    assert ib["exp"] == 0.67 and ib["temp"] == 1.0 and ib["sat"] == 0.2 and not eng.total(b["key"])["locked"]
+    eng.undo()
+    eng.store.cut(a["key"])["intent"].update(exp=0.0, temp=0.0, sat=0.0)
+    eng.store.cut(a["key"])["trim"] = None
