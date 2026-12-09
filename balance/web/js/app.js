@@ -1889,6 +1889,7 @@ function wire() {
   $("#seg-compare").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
     ui.compare = b.dataset.v === "before";
+    ui.compareHeld = false;
     $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x === b));
     redraw();
   });
@@ -2052,7 +2053,7 @@ function wire() {
       case "ArrowUp": case "+": case "=": e.preventDefault(); return nudge(1, e);
       case "ArrowDown": case "-": case "_": e.preventDefault(); return nudge(-1, e);
       case "Tab": if (mode() !== "none" && activeGroup() && ui.sel.size) { e.preventDefault(); ui.scope = ui.scope === "cut" ? "group" : "cut"; renderMeter(); } return;
-      case "\\": if (!ui.compare) { ui.compare = true; $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "before")); ui.view === "edge" ? renderPairs() : renderGrid(); } return;
+      case "\\": case "₩": if (!ui.compare) { ui.compare = ui.compareHeld = true; $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "before")); ui.view === "edge" ? renderPairs() : renderGrid(); } return;
       case "?": return openPop($("#btn-help"), helpPop(), "help");
     }
     if (mod || e.altKey) return;
@@ -2067,13 +2068,16 @@ function wire() {
       case "KeyA": return ui.st.job ? null : act("analyze", {});
     }
   });
-  document.addEventListener("keyup", (e) => {
-    if (e.key === "\\" && ui.compare) {
-      ui.compare = false;
-      $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "after"));
-      ui.view === "edge" ? renderPairs() : renderGrid();
-    }
-  });
+  // 촬영본 보기는 \ 를 누르고 있는 동안만. 한글 자판 · Mac 한글 입력에서는 같은 키가 ₩ 로 온다.
+  // 누른 채로 다른 창으로 가면 keyup 이 오지 않으므로 창을 떠날 때도 놓는다
+  const releaseCompare = () => {
+    if (!ui.compare || !ui.compareHeld) return;
+    ui.compare = ui.compareHeld = false;
+    $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "after"));
+    ui.view === "edge" ? renderPairs() : renderGrid();
+  };
+  document.addEventListener("keyup", (e) => { if (e.code === "Backslash" || e.key === "\\" || e.key === "₩") releaseCompare(); });
+  window.addEventListener("blur", releaseCompare);
 }
 
 boot();
