@@ -2215,9 +2215,11 @@ class Engine:
                 self._bump()
                 self._toast(f"매칭 중 오류가 났습니다: {type(e).__name__}: {str(e)[:120]}", "error")
                 raise
+            # 쓰기를 먼저 걸고 작업 표시를 내린다: 작업이 끝난 것을 본 쪽(화면 · 다음 작업)이 쓰기가 줄에 서기 전에
+            # Resolve 상태를 읽으면 아직 안 쓴 값을 '동기화 필요' 로 본다 (느린 PC 에서 드러나던 틈)
+            self._schedule_apply()
             self.job = None
         self._bump()
-        self._schedule_apply()
         if cancelled:
             self._toast("분석을 멈췄습니다. 끝난 컷까지만 반영했습니다")
         else:
