@@ -418,6 +418,7 @@ function renderGrid() {
     else if (c.sync === "pending" && !ui.st.settings.auto_apply) tags.push(["i-unlink", "", "아직 Resolve 에 쓰지 않은 값"]);
     if (c.shared > 1) tags.push(["i-layers", "", `같은 소스 구간을 ${c.shared}컷이 함께 씁니다: 값도 함께 바뀝니다. 우클릭 → 이 컷만 따로 보정`]);
     if (c.split) tags.push(["i-unlink", "", "같은 소스 구간이지만 이 컷만 따로 보정합니다. 우클릭 → 다시 함께 보정"]);
+    if (c.tint && c.tint.flag) tags.push(["i-tint", "t-warn", `${tintText(c.tint).head}. ${tintText(c.tint).sub.replace(/<br>/g, " ")}`]);
     if (c.skin && c.skin.flag) tags.push(["i-ring", "t-warn", `피부톤: ${skinText(c.skin)} (${SKIN_BASIS[c.skin.basis] || ""}). 노출 · WB 탭 → 피부톤 맞추기`]);
     if (c.locked) tags.push(["i-lock", "", "잠금"]);
     if (c.kind && F.KIND_ICON[c.kind]) tags.push([F.KIND_ICON[c.kind], "", F.KIND_LABEL[c.kind]]);
@@ -781,6 +782,7 @@ function renderMeter() {
     wn += `<span>${wn ? "/ " : ""}의도 ${parts.join(", ")}</span>`;
   }
   $("#wb-note").innerHTML = wn;
+  renderTint(groupMode);
   renderSkin(groupMode);
 
   // 채도
@@ -1281,6 +1283,63 @@ function setClip(on) {
   thumbs.setClip(ui.clip);
   const b = $("#tg-clip");
   if (b) { b.classList.toggle("is-on", ui.clip); b.setAttribute("aria-pressed", String(ui.clip)); }
+}
+
+// 틴트 판정: 피부가 스킨 라인에 있는지 (없으면 무채색이 무채색인지). t 는 제안 (칸, + 는 마젠타를 더하라)
+const TINT_BASIS = { out: "Resolve 화면의 피부 기준", skin: "LOOK 전 피부 기준", neutral: "무채색 기준" };
+const tintMove = (t) => `${t > 0 ? "마젠타" : "그린"} ${t > 0 ? "+" : "−"}${Math.abs(t).toFixed(1)}칸`;
+function tintText(r) {
+  if (!r) return null;
+  if (r.verdict === "light") {
+    const off = r.skin_out ?? r.skin_pre ?? r.neutral;
+    return { head: "틴트 판단 안 함", sub: off != null && Math.abs(off) > 5 ? `${r.neutral != null && r.skin_pre == null && r.skin_out == null ? "무채색을" : "피부를"} 바로잡으려면 ${Math.abs(off).toFixed(0)}칸이나 필요합니다. WB 오차보다 의도한 조명 색으로 보입니다` : "피부에 색 조명이 걸린 컷입니다" };
+  }
+  if (r.verdict === "none") return { head: "틴트 판단 불가", sub: "얼굴도 무채색도 없는 화면입니다" };
+  const where = r.deg != null && r.basis !== "neutral"
+    ? `피부가 스킨 라인${Math.abs(r.deg) < 1 ? " 위" : `에서 ${r.deg > 0 ? "노랑 · 그린" : "빨강 · 마젠타"} 쪽으로 ${Math.abs(r.deg).toFixed(0)}°`}`
+    : r.neutral != null ? `무채색이 ${Math.abs(r.neutral) < 0.3 ? "무채색" : `${r.neutral > 0 ? "그린" : "마젠타"} 쪽으로 ${Math.abs(r.neutral).toFixed(1)}칸`}` : "";
+  const extra = [];
+  if (r.conflict) extra.push(`무채색은 반대(${r.neutral > 0 ? "그린" : "마젠타"} 쪽)로 나옵니다. 조명 색이 섞였을 수 있습니다`);
+  if (r.basis === "skin") extra.push("썸네일을 'Resolve 화면' 으로 받으면 LOOK 뒤 출력으로 잽니다");
+  if (r.verdict === "ok") return { head: "틴트 적정", sub: [`${where} · ${TINT_BASIS[r.basis]}`, ...extra].join("<br>"), ok: true };
+  return { head: `틴트 ${r.verdict === "green" ? "그린" : "마젠타"} 쪽 · ${tintMove(r.t)} 제안`, sub: [`${where} · ${TINT_BASIS[r.basis]}`, ...extra].join("<br>"), warn: r.flag };
+}
+function renderTint(groupMode) {
+  const row = $("#tint-row");
+  if (!row) return;
+  const g = groupMode ? activeGroup() : null;
+  const cuts = groupMode ? ui.st.cuts.filter((c) => g && c.group === g.id && !c.excluded) : selCuts();
+  const rs = cuts.map((c) => c.tint).filter(Boolean);
+  row.hidden = !rs.length;
+  if (!rs.length) return;
+  const b = $("#btn-tint");
+  const usable = cuts.filter((c) => c.tint && c.tint.t != null && !c.locked);
+  if (!groupMode && cuts.length === 1) {
+    const tt = tintText(cuts[0].tint);
+    $("#tint-text").innerHTML = `<b class="${tt.warn ? "is-warn" : tt.ok ? "is-ok" : ""}">${tt.head}</b><small>${tt.sub}</small>`;
+    const t = cuts[0].tint.t;
+    b.disabled = t == null || Math.abs(t) < 0.25 || cuts[0].locked;
+    b.textContent = t != null ? tintMove(t) : "틴트 제안대로";
+    b.onclick = () => act("tint/fix", { keys: [cuts[0].key] });
+    return;
+  }
+  const n = { green: 0, magenta: 0, ok: 0 };
+  for (const r of rs) if (r.verdict in n) n[r.verdict]++;
+  const ts = usable.map((c) => c.tint.t).sort((x, y) => x - y);
+  const med = ts.length ? (ts.length % 2 ? ts[(ts.length - 1) / 2] : (ts[ts.length / 2 - 1] + ts[ts.length / 2]) / 2) : null;
+  const parts = [n.green && `그린 ${n.green}`, n.magenta && `마젠타 ${n.magenta}`, n.ok && `적정 ${n.ok}`].filter(Boolean).join(" · ");
+  $("#tint-text").innerHTML = `<b class="${n.green + n.magenta > n.ok ? "is-warn" : ""}">${groupMode ? "그룹 틴트" : `${cuts.length}컷 틴트`}: ${parts || "판단할 컷 없음"}</b>`
+    + `<small>${groupMode ? (med != null ? `중앙값으로 그룹 틴트를 옮기면 컷끼리 맞춘 관계는 그대로입니다` : "") : "컷마다 자기 제안만큼 옮깁니다"}</small>`;
+  if (groupMode) {
+    b.disabled = med == null || Math.abs(med) < 0.25;
+    b.textContent = med != null ? `그룹 ${tintMove(med)}` : "틴트 제안대로";
+    b.onclick = () => act("tint/fix", { gid: g.id });
+  } else {
+    const todo = usable.filter((c) => Math.abs(c.tint.t) >= 0.25);
+    b.disabled = !todo.length;
+    b.textContent = `${todo.length}컷 틴트 제안대로`;
+    b.onclick = () => act("tint/fix", { keys: todo.map((c) => c.key) });
+  }
 }
 
 // 같은 인물 피부톤: 그룹 안의 같은 인물과 WB 버튼 칸 수로 얼마나 다른지
@@ -1889,6 +1948,7 @@ function wire() {
   $("#seg-compare").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
     ui.compare = b.dataset.v === "before";
+    ui.compareHeld = false;
     $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x === b));
     redraw();
   });
@@ -2052,7 +2112,7 @@ function wire() {
       case "ArrowUp": case "+": case "=": e.preventDefault(); return nudge(1, e);
       case "ArrowDown": case "-": case "_": e.preventDefault(); return nudge(-1, e);
       case "Tab": if (mode() !== "none" && activeGroup() && ui.sel.size) { e.preventDefault(); ui.scope = ui.scope === "cut" ? "group" : "cut"; renderMeter(); } return;
-      case "\\": if (!ui.compare) { ui.compare = true; $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "before")); ui.view === "edge" ? renderPairs() : renderGrid(); } return;
+      case "\\": case "₩": if (!ui.compare) { ui.compare = ui.compareHeld = true; $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "before")); ui.view === "edge" ? renderPairs() : renderGrid(); } return;
       case "?": return openPop($("#btn-help"), helpPop(), "help");
     }
     if (mod || e.altKey) return;
@@ -2067,13 +2127,16 @@ function wire() {
       case "KeyA": return ui.st.job ? null : act("analyze", {});
     }
   });
-  document.addEventListener("keyup", (e) => {
-    if (e.key === "\\" && ui.compare) {
-      ui.compare = false;
-      $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "after"));
-      ui.view === "edge" ? renderPairs() : renderGrid();
-    }
-  });
+  // 촬영본 보기는 \ 를 누르고 있는 동안만. 한글 자판 · Mac 한글 입력에서는 같은 키가 ₩ 로 온다.
+  // 누른 채로 다른 창으로 가면 keyup 이 오지 않으므로 창을 떠날 때도 놓는다
+  const releaseCompare = () => {
+    if (!ui.compare || !ui.compareHeld) return;
+    ui.compare = ui.compareHeld = false;
+    $$("#seg-compare button").forEach((x) => x.classList.toggle("is-on", x.dataset.v === "after"));
+    ui.view === "edge" ? renderPairs() : renderGrid();
+  };
+  document.addEventListener("keyup", (e) => { if (e.code === "Backslash" || e.key === "\\" || e.key === "₩") releaseCompare(); });
+  window.addEventListener("blur", releaseCompare);
 }
 
 boot();

@@ -508,6 +508,8 @@ svg { width: 16px; height: 16px; display: block; flex: none; }
 .skin-row > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .skin-row b { font-weight: 500; color: var(--k7); }
 .skin-row b.is-warn { color: var(--warn); }
+.skin-row b.is-ok { color: var(--k7); }
+.tint-row + .skin-row { margin-top: 6px; }
 .skin-row small { color: var(--k5); font-size: 11px; }
 .skin-row .tiny-btn { flex: none; }
 .pop-text { margin: 0 0 12px; font-size: 12.5px; line-height: 1.65; color: var(--k6); }

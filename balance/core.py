@@ -22,6 +22,7 @@ from .analysis.clip import ANALYSIS_VERSION, Cancelled, analyze_clip
 from .analysis.faces import MODEL_URLS, SFACE, YUNET, FaceEngine
 from .analysis.match import ShotIn, match_group
 from .color import curves, lut, preview, spaces
+from .color import tint as tintm
 from .color.gamuts import EXPOSURE_W
 from .media.decode import RAW_EXT, DecodeError, VideoSource
 from .media.synthetic import SyntheticSource
@@ -34,6 +35,7 @@ UNDO_DEPTH = 60
 
 PLAYHEAD_POLL = 0.7        # Resolve 재생헤드를 읽는 간격 (초)
 PLAYHEAD_SLOW = 4.0        # 재생헤드 아래 컷을 못 읽는 동안 · Resolve 가 느릴 때의 간격
+TINT_FACE_SCORE = 0.75     # Resolve 스틸에서 틴트를 잴 얼굴의 최소 검출 점수
 SKIN_MIN_Q = 0.25          # 피부톤 비교에 쓰는 얼굴의 최소 품질 (매칭과 같은 기준)
 SKIN_FLAG = 2.0            # 같은 인물 피부가 WB 버튼 이만큼 다르면 카드에 표시
 SKIN_MIN_FIX = 0.5         # 이보다 작은 차이는 맞추지 않는다 (얼굴 측정의 흔들림)
@@ -128,6 +130,7 @@ class Engine:
         self._goto_at = 0.0
         self._ph_miss = 0
         self._ph_next = 0.0
+        self._tint_cache: dict[str, tuple] = {}
         self._ph_stop = threading.Event()
         threading.Thread(target=self._playhead_loop, name="playhead", daemon=True).start()
 
@@ -1612,8 +1615,10 @@ class Engine:
                     if table is not None:
                         lname = name.replace("_r.jpg", "_r.lut")
                         (tdir / lname).write_bytes(fit.pack(table))
+                    skin = self._still_skin(rgb)
                     with self.lock:
-                        self.store.cuts[k]["rthumb"] = {"name": name, "t": int(time.time()), "lut": lname, "sig": self._rthumb_sig(k)}
+                        self.store.cuts[k]["rthumb"] = {"name": name, "t": int(time.time()), "lut": lname, "sig": self._rthumb_sig(k),
+                                                        "skin": skin}
                     n += 1
                     self.job["done"] += 1
                     self._bump(save=False)
@@ -2215,9 +2220,11 @@ class Engine:
                 self._bump()
                 self._toast(f"매칭 중 오류가 났습니다: {type(e).__name__}: {str(e)[:120]}", "error")
                 raise
+            # 쓰기를 먼저 걸고 작업 표시를 내린다: 작업이 끝난 것을 본 쪽(화면 · 다음 작업)이 쓰기가 줄에 서기 전에
+            # Resolve 상태를 읽으면 아직 안 쓴 값을 '동기화 필요' 로 본다 (느린 PC 에서 드러나던 틈)
+            self._schedule_apply()
             self.job = None
         self._bump()
-        self._schedule_apply()
         if cancelled:
             self._toast("분석을 멈췄습니다. 끝난 컷까지만 반영했습니다")
         else:
@@ -2316,6 +2323,143 @@ class Engine:
                     it["tint"] = round(float(np.clip(it["tint"] + tint, -40, 40)), 3)
                     it["sat"] = round(float(np.clip(it.get("sat", 0.0) + sat, -1.3, 0.85)), 5)
                     it["con"] = round(float(np.clip(it.get("con", 0.0) + con, -1.0, 1.0)), 5)
+        self._bump()
+        self._schedule_apply()
+
+    # ============================================================ 틴트 판정
+    def _still_skin(self, rgb: np.ndarray) -> list | None:
+        """Resolve 가 내보낸 스틸(출력, 709 인코딩)에서 얼굴을 찾아 볼 · 이마 피부색을 잰다. 틴트 판정의 'Resolve 화면' 기준."""
+        try:
+            if not self.faces.available:
+                return None
+            from .analysis.measure import sample_skin
+            img = np.clip(rgb, 0, 1).astype(np.float32)
+            bgr = (img[:, :, ::-1] * 255 + 0.5).astype(np.uint8)
+            out = []
+            for f in self.faces.detect(bgr):
+                if f["score"] < TINT_FACE_SCORE:
+                    continue
+                sk = sample_skin(img, f["lm"], None, f["score"])
+                if sk is None or sk["quality"] < 0.3:
+                    continue
+                out.append({"rgb": [round(float(v), 5) for v in sk["rgb"]], "q": round(float(sk["quality"]), 3)})
+            out.sort(key=lambda d: -d["q"])
+            return out[:6] or None
+        except Exception as e:  # noqa: BLE001  틴트 판정을 못 해도 썸네일은 받는다
+            print(f"[tint] 스틸 피부 측정 실패: {type(e).__name__}: {e}")
+            return None
+
+    def _tint(self, k: str) -> dict | None:
+        """컷의 틴트 판정과 제안 (틴트 버튼 칸, + 는 마젠타를 더하라).
+        피부가 있으면 피부(최신 Resolve 화면이 있으면 그 출력, 없으면 LOOK 전 계산), 없으면 무채색으로."""
+        c = self.store.cuts.get(k)
+        a = self._analysis(k)
+        if c is None or a is None or self._is_stale(k):
+            return None
+        t = self.total(k)
+        rt = c.get("rthumb") or {}
+        fresh = bool(rt.get("skin")) and rt.get("sig") == self._rthumb_sig(k)
+        sig = (tuple(round(float(v), 5) for v in t["slope"]), tuple(round(float(v), 5) for v in t["offset"]),
+               round(float(t["sat"]), 4), rt.get("t") if fresh else None, id(a), tuple((c.get("auto") or {}).get("notes") or ()))
+        hit = self._tint_cache.get(k)
+        if hit and hit[0] == sig:
+            return hit[1]
+        slope, off, sat = np.asarray(t["slope"], np.float64), np.asarray(t["offset"], np.float64), float(t["sat"])
+        notes = set((c.get("auto") or {}).get("notes") or [])
+        light = bool({"light_color", "light_on_skin"} & notes)
+        faces = [f for f in (a.get("faces") or [])
+                 if f.get("quality", 0) >= SKIN_MIN_Q and f.get("clip", 0) < 0.4 and all(v > 0 for v in (f.get("rgb") or [0]))]
+        # LOOK 전 피부: 얼굴마다 스킨 라인에 올리는 틴트를 구해 품질로 가중 평균
+        pre, w_pre, degs = [], [], []
+        for f in faces:
+            rgb = np.asarray(f["rgb"], np.float64)
+            deg, ch = tintm.pre_look(rgb, slope, off, sat)
+            if ch < tintm.MIN_CHROMA:
+                continue
+            x = tintm.solve_skin(rgb, slope, off, sat)
+            if x is None:
+                continue
+            pre.append(x)
+            w_pre.append(float(f["quality"]))
+            degs.append(tintm.ang_err(deg))
+        skin_pre = float(np.average(pre, weights=w_pre)) if pre else None
+        deg_pre = float(np.average(degs, weights=w_pre)) if pre else None
+        # Resolve 화면(출력) 피부: 각도 차이를 LOOK 전 기울기로 칸으로 바꾼다 (LOOK 이 색상을 크게 돌리지 않는다고 보고)
+        skin_out = deg_out = None
+        if fresh:
+            ss = [(tintm.hue(d["rgb"]), d["q"]) for d in rt["skin"]]
+            ss = [((deg, ch), q) for (deg, ch), q in ss if ch >= tintm.MIN_CHROMA]
+            if ss:
+                deg_out = float(np.average([tintm.ang_err(deg) for (deg, _), _ in ss], weights=[q for _, q in ss]))
+                ref = np.asarray(faces[0]["rgb"], np.float64) if faces else tintm.CANON_DWG
+                skin_out = -deg_out / tintm.sensitivity(ref, slope, off, sat)
+        # 무채색: 화면에서 가장 채도가 낮은 미드톤이 정말 무채색에 가까울 때만
+        neu = None
+        st = (a.get("head") or {}).get("stats") or {}
+        if st.get("chroma_neutral") is not None and float(st.get("sat_neutral", 9)) <= tintm.NEUTRAL_MAX_SAT:
+            neu = -float(tintm.neutral(st["chroma_neutral"], slope))
+        # 피부가 스킨 라인에서 아주 멀거나 무채색이 크게 기운 것은 WB 가 틀린 것이 아니라 의도한 조명 색이다 (LED 무대 등)
+        main = skin_out if skin_out is not None else skin_pre if skin_pre is not None else neu
+        if main is not None and abs(main) > tintm.LIGHT_BTN:
+            light = True
+        if light:
+            basis, sug = "light", None
+        elif skin_out is not None:
+            basis, sug = "out", skin_out
+        elif skin_pre is not None:
+            basis, sug = "skin", skin_pre
+        elif neu is not None:
+            basis, sug = "neutral", neu
+        else:
+            basis, sug = None, None
+        if sug is not None:
+            sug = float(np.clip(sug, -tintm.MAX_BTN, tintm.MAX_BTN))
+        skin_s = skin_out if skin_out is not None else skin_pre
+        conflict = bool(skin_s is not None and neu is not None and abs(skin_s) >= 1.0 and abs(neu) >= 1.0
+                        and np.sign(skin_s) != np.sign(neu))
+        rep = dict(t=None if sug is None else round(sug, 2), basis=basis, verdict=tintm.verdict(sug) if basis != "light" else "light",
+                   flag=bool(sug is not None and abs(sug) >= tintm.WARN_BTN),
+                   deg=None if (deg_out if basis == "out" else deg_pre) is None else round(deg_out if basis == "out" else deg_pre, 1),
+                   skin_pre=None if skin_pre is None else round(skin_pre, 2), skin_out=None if skin_out is None else round(skin_out, 2),
+                   neutral=None if neu is None else round(neu, 2), faces=len(pre) or (len(rt.get("skin") or []) if fresh else 0),
+                   conflict=conflict)
+        self._tint_cache[k] = (sig, rep)
+        return rep
+
+    def tint_fix(self, keys: list[str] | None = None, gid: str | None = None) -> None:
+        """틴트 제안대로. gid 를 주면 그룹 틴트를 그룹 안 컷 제안의 중앙값만큼 (매칭된 관계는 그대로),
+        아니면 고른 컷마다 자기 제안만큼 옮긴다."""
+        with self.lock:
+            if self.store is None:
+                return
+            if gid:
+                keys = [k for k in self._group_keys(gid) if not self.store.cuts[k].get("excluded")]
+            reps = {k: self._tint(k) for k in (keys or []) if k in self.by_key}
+            reps = {k: r for k, r in reps.items() if r and r["t"] is not None and not self.store.cuts[k].get("locked")}
+            if not reps:
+                self._toast("틴트를 판단할 수 있는 컷이 없습니다 (얼굴이나 무채색이 있어야 하고, 색 조명 컷은 판단하지 않습니다)")
+                return
+            if gid:
+                d = float(np.median([r["t"] for r in reps.values()]))
+                if abs(d) < tintm.OK_BTN / 2:
+                    self._toast("그룹 틴트는 이미 적정입니다")
+                    return
+                self._push_undo()
+                g = self.store.groups[gid]["intent"]
+                g["tint"] = round(float(np.clip(g["tint"] + d, -40, 40)), 2)
+                msg = f"그룹 틴트를 {'마젠타' if d > 0 else '그린'} 쪽으로 {abs(d):.1f}칸 옮겼습니다 ({len(reps)}컷의 중앙값)"
+            else:
+                todo = {k: r for k, r in reps.items() if abs(r["t"]) >= tintm.OK_BTN / 2}
+                if not todo:
+                    self._toast("틴트는 이미 적정입니다")
+                    return
+                self._push_undo()
+                for k, r in todo.items():
+                    it = self.store.cuts[k]["intent"]
+                    it["tint"] = round(float(np.clip(it["tint"] + r["t"], -40, 40)), 2)
+                msg = (f"틴트를 {'마젠타' if next(iter(todo.values()))['t'] > 0 else '그린'} 쪽으로 {abs(next(iter(todo.values()))['t']):.1f}칸 옮겼습니다"
+                       if len(todo) == 1 else f"{len(todo)}컷의 틴트를 제안대로 옮겼습니다")
+        self._toast(msg)
         self._bump()
         self._schedule_apply()
 
@@ -3166,6 +3310,7 @@ class Engine:
                     "camera": spaces.from_camera(cut.get("meta"))[1] or None,
                     "adj": c.get("adj"),
                     "skin": skin.get(k),
+                    "tint": self._tint(k),
                     "sync": self._sync_state(cut), "drift": self.drift.get(cut["id"]),
                     "post": self._post_lut(k),
                     "split": "#" in k,

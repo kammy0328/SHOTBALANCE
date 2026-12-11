@@ -100,6 +100,7 @@ def _actions(engine: Engine, quit_cb):
         "resolve/sync": lambda d: engine.sync(d.get("keys")),
         "resolve/check": lambda d: engine.check_sync(d.get("keys")),
         "skin/fix": lambda d: engine.skin_fix(list(d.get("keys") or [])),
+        "tint/fix": lambda d: engine.tint_fix(list(d.get("keys") or []) or None, d.get("gid")),
         "split": lambda d: engine.split_cuts(d.get("ids"), bool(d.get("on", True))),
         "reset": lambda d: engine.reset_cuts(d.get("keys"), str(d.get("level", "values"))),
         "copy": lambda d: engine.copy_cut(str(d.get("key", ""))),
