@@ -1368,3 +1368,58 @@ def test_playhead_survives_closed_resolve(eng):
         s.resolve = real
         eng._ph_next = 0.0
         eng._ph_miss = 0
+
+
+def test_tint_math():
+    """틴트 1칸은 피부를 약 5~6° 돌린다. 틴트를 일부러 틀면 그만큼 되돌리라고 제안한다."""
+    from balance.color import tint as T
+    one, z = np.ones(3), np.zeros(3)
+    assert abs(T.solve_skin(T.CANON_DWG, one, z, 1.0)) < T.OK_BTN          # 보통 피부는 스킨 라인 근처
+    for d in (-4, -1.5, 2, 5):
+        base = T.solve_skin(T.CANON_DWG, one, z, 1.0)
+        assert abs(T.solve_skin(T.CANON_DWG, T.tint_gain(d), z, 1.0) - (base - d)) < 0.1
+    assert -7 < T.sensitivity(T.CANON_DWG, one, z, 1.0) < -4
+    assert T.verdict(0.2) == "ok" and T.verdict(1.0) == "green" and T.verdict(-1.0) == "magenta" and T.verdict(None) == "none"
+    # 같은 Y'CbCr 피부가 그린으로 기울면 각도가 커진다 (+ 는 노랑 · 그린 쪽)
+    deg, _ = T.hue([0.80, 0.66, 0.54])
+    assert T.ang_err(deg) > 0
+
+
+def test_tint_report_and_fix(eng):
+    """틴트를 그린 쪽으로 틀면 '그린' 으로 보고 그만큼 제안하고, 제안대로 누르면 적정이 된다. 그룹 단위도."""
+    if not any(c["analyzed"] for c in eng.state()["cuts"]):
+        eng.analyze()
+        wait(lambda: eng.job is not None or any(c["analyzed"] for c in eng.state()["cuts"]), 20)
+        wait(lambda: eng.job is None)
+    st = eng.state()
+    c = next(c for c in st["cuts"] if c["tint"] and c["tint"]["basis"] == "skin" and not c["locked"])
+    k, t0 = c["key"], c["tint"]["t"]
+    eng.intent("cut", keys=[k], tint=-3)                       # 그린 쪽으로 3칸
+    r = next(x for x in eng.state()["cuts"] if x["key"] == k)["tint"]
+    assert r["verdict"] == "green" and r["flag"] and abs(r["t"] - (t0 + 3)) < 0.4, (t0, r)
+    eng.tint_fix([k])
+    r = next(x for x in eng.state()["cuts"] if x["key"] == k)["tint"]
+    assert r["verdict"] == "ok" and abs(r["t"]) < 0.1
+    eng.undo(); eng.undo()
+    # Resolve 화면에서 잰 피부가 있으면 그것을 기준으로 (LOOK 뒤 출력)
+    with eng.lock:
+        rt = eng.store.cuts[k].setdefault("rthumb", {})
+        saved = dict(rt)
+        rt.update({"name": "x_r.jpg", "t": 1, "sig": eng._rthumb_sig(k), "skin": [{"rgb": [0.80, 0.66, 0.54], "q": 1.0}]})
+    r = next(x for x in eng.state()["cuts"] if x["key"] == k)["tint"]
+    assert r["basis"] == "out" and r["verdict"] == "green" and r["deg"] > 0
+    with eng.lock:
+        eng.store.cuts[k]["rthumb"] = saved or None
+    # 그룹: 중앙값만큼 그룹 틴트를 옮긴다
+    gid = c["group"]
+    g0 = next(g for g in eng.state()["groups"] if g["id"] == gid)["intent"]["tint"]
+    eng.intent("group", gid=gid, tint=-2)
+    eng.tint_fix(gid=gid)
+    rs = [x["tint"] for x in eng.state()["cuts"] if x["group"] == gid and x["tint"] and x["tint"]["t"] is not None]
+    assert abs(float(np.median([r["t"] for r in rs]))) < 0.3
+    eng.undo(); eng.undo()
+    assert abs(next(g for g in eng.state()["groups"] if g["id"] == gid)["intent"]["tint"] - g0) < 1e-6
+    # 색 조명 컷은 판단하지 않는다
+    for x in eng.state()["cuts"]:
+        if x["auto"] and {"light_color", "light_on_skin"} & set(x["auto"].get("notes") or []):
+            assert x["tint"]["verdict"] == "light" and x["tint"]["t"] is None

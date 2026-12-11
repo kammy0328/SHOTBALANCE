@@ -7,5 +7,5 @@ import os as _os
 for _k in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
     _os.environ.setdefault(_k, "1")
 
-__version__ = "0.8.5"
+__version__ = "0.8.6"
 APP_NAME = "ShotBalance"
